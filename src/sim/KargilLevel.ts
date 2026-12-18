@@ -128,12 +128,21 @@ export interface KargilLaserDesignator {
   pulse: number;
 }
 
+export type ContinuousCampaignId = 'SIM_KARGIL_1999' | 'SIM_LONGEWALA_1971';
+
+export interface ContinuousLevelController {
+  step(host: KargilEngineHost, wallDt: number): void;
+}
+
 export interface KargilEngineHost {
   worldWidth: number;
   weaponsHold: boolean;
   kargilMode: boolean;
+  continuousCampaignId: ContinuousCampaignId | null;
   kargilTime: number;
   kargilCaption: string;
+  kargilEndTitleLine1: string;
+  kargilEndTitleLine2: string;
   kargilLaser: KargilLaserDesignator;
   kargilSkyNightAlpha: number;
   kargilDawnAlpha: number;
@@ -447,9 +456,12 @@ export class KargilLevelController {
 
     host.worldWidth = KARGIL_WORLD_W;
     host.kargilMode = true;
+    host.continuousCampaignId = 'SIM_KARGIL_1999';
     host.kargilTime = 0;
     host.weaponsHold = true;
     host.kargilCaption = KARGIL_BEATS[0].caption;
+    host.kargilEndTitleLine1 = '26 JUL 1999';
+    host.kargilEndTitleLine2 = 'PEAKS RECLAIMED';
     host.kargilLaser = { active: false, fromX: 0, fromY: 0, toX: KARGIL_PT5060_X, toY: 750, pulse: 0 };
     host.kargilSkyNightAlpha = 0;
     host.kargilDawnAlpha = 0;

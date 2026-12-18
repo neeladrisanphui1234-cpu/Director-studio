@@ -5,9 +5,17 @@ import {
   KARGIL_WORLD_W,
   KargilLevelController,
   getKargilTerrainY,
+  type ContinuousCampaignId,
+  type ContinuousLevelController,
   type KargilEngineHost,
   type KargilLaserDesignator,
 } from './KargilLevel';
+import {
+  LONGEWALA_DURATION_SEC,
+  LONGEWALA_WORLD_W,
+  LongewalaLevelController,
+  getLongewalaTerrainY,
+} from './LongewalaLevel';
 import { SCENARIOS, SCENARIO_ORDER } from './scenarios';
 import {
   FORGE_MAPS,
@@ -228,8 +236,11 @@ export class BattleEngine {
   public worldWidth = WORLD_W;
   public weaponsHold = false;
   public kargilMode = false;
+  public continuousCampaignId: ContinuousCampaignId | null = null;
   public kargilTime = 0;
   public kargilCaption = '';
+  public kargilEndTitleLine1 = '26 JUL 1999';
+  public kargilEndTitleLine2 = 'PEAKS RECLAIMED';
   public kargilLaser: KargilLaserDesignator = {
     active: false,
     fromX: 0,
@@ -243,7 +254,7 @@ export class BattleEngine {
   public kargilEndCardAlpha = 0;
 
   private nextId = 1;
-  private kargilController: KargilLevelController | null = null;
+  private kargilController: ContinuousLevelController | null = null;
   private groundSamples: number[] = [];
   private reinforcementTimer = 0;
   private lastGunCueTime = -1;
@@ -624,6 +635,9 @@ export class BattleEngine {
 
   public getGroundY(x: number): number {
     if (this.kargilMode) {
+      if (this.continuousCampaignId === 'SIM_LONGEWALA_1971') {
+        return getLongewalaTerrainY(x, this.scenario.groundBaseY);
+      }
       return getKargilTerrainY(x, this.scenario.groundBaseY);
     }
     const clampedX = Math.max(0, Math.min(this.worldWidth, x));
@@ -795,18 +809,25 @@ export class BattleEngine {
     }
   }
 
-  public startKargilLevel(): void {
+  public startContinuousLevel(campaignId: ContinuousCampaignId): void {
+    const isLongewala = campaignId === 'SIM_LONGEWALA_1971';
+    const worldW = isLongewala ? LONGEWALA_WORLD_W : KARGIL_WORLD_W;
+    const durationSec = isLongewala ? LONGEWALA_DURATION_SEC : KARGIL_DURATION_SEC;
+
     const idx = SCENARIO_ORDER.indexOf('ladakh');
     if (idx !== -1) this.scenarioIndex = idx;
     this.loadScenario('ladakh', { spawnForces: false });
     this.kargilMode = true;
+    this.continuousCampaignId = campaignId;
     this.kargilTime = 0;
     this.kargilCaption = '';
+    this.kargilEndTitleLine1 = isLongewala ? '05 DEC 1971' : '26 JUL 1999';
+    this.kargilEndTitleLine2 = isLongewala ? 'LONGEWALA HELD' : 'PEAKS RECLAIMED';
     this.kargilLaser = { active: false, fromX: 0, fromY: 0, toX: 0, toY: 0, pulse: 0 };
-    this.kargilSkyNightAlpha = 0;
+    this.kargilSkyNightAlpha = isLongewala ? 1 : 0;
     this.kargilDawnAlpha = 0;
     this.kargilEndCardAlpha = 0;
-    this.worldWidth = KARGIL_WORLD_W;
+    this.worldWidth = worldW;
     this.weaponsHold = true;
     this.autoCycleEnabled = false;
     this.props = [];
@@ -823,26 +844,44 @@ export class BattleEngine {
     this.pendingDecals = [];
     this.scenario = {
       ...SCENARIOS.ladakh,
-      name: 'OP VIJAY // KARGIL 1999',
-      subtitle: 'CONTINUOUS 9200PX THEATER',
-      durationSec: KARGIL_DURATION_SEC,
+      name: isLongewala ? 'LONGEWALA 1971 // THAR HOLD' : 'OP VIJAY // KARGIL 1999',
+      subtitle: isLongewala ? 'CONTINUOUS 8800PX DESERT THEATER' : 'CONTINUOUS 9200PX THEATER',
+      durationSec,
       groundBaseY: 980,
+      weather: isLongewala ? 'dust' : SCENARIOS.ladakh.weather,
     };
     this.groundSamples = [];
     const count = 461;
     for (let i = 0; i < count; i++) {
-      const wx = (i / (count - 1)) * KARGIL_WORLD_W;
-      this.groundSamples.push(getKargilTerrainY(wx, 980));
+      const wx = (i / (count - 1)) * worldW;
+      this.groundSamples.push(
+        isLongewala ? getLongewalaTerrainY(wx, 980) : getKargilTerrainY(wx, 980),
+      );
     }
     this.initWeather();
-    this.kargilController = new KargilLevelController();
-    this.kargilController.resetAndPopulate(this as KargilEngineHost);
+    if (isLongewala) {
+      const controller = new LongewalaLevelController();
+      controller.resetAndPopulate(this as KargilEngineHost);
+      this.kargilController = controller;
+    } else {
+      const controller = new KargilLevelController();
+      controller.resetAndPopulate(this as KargilEngineHost);
+      this.kargilController = controller;
+    }
     this.cameraMode = 'PAN_CLASH';
     this.opticsMode = 'TAC_COLOR';
     this.stylePreset = 'BORDERLANDS_INK';
     this.cameraModeTransition.active = false;
     this.transitionFlash = 0;
     this.onScenarioChange?.(this.scenario);
+  }
+
+  public startKargilLevel(): void {
+    this.startContinuousLevel('SIM_KARGIL_1999');
+  }
+
+  public startLongewalaLevel(): void {
+    this.startContinuousLevel('SIM_LONGEWALA_1971');
   }
 
   public allocateId(): number {
@@ -888,9 +927,12 @@ export class BattleEngine {
     options?: { spawnForces?: boolean; forgeMapId?: ForgeMapId },
   ): void {
     this.kargilMode = false;
+    this.continuousCampaignId = null;
     this.kargilController = null;
     this.kargilTime = 0;
     this.kargilCaption = '';
+    this.kargilEndTitleLine1 = '26 JUL 1999';
+    this.kargilEndTitleLine2 = 'PEAKS RECLAIMED';
     this.kargilLaser.active = false;
     this.kargilSkyNightAlpha = 0;
     this.kargilDawnAlpha = 0;
@@ -1831,8 +1873,12 @@ export class BattleEngine {
     if (this.camera.hitStopFrames > 0) {
       this.camera.hitStopFrames -= 1;
       if (this.kargilMode) {
+        const maxDuration =
+          this.continuousCampaignId === 'SIM_LONGEWALA_1971'
+            ? LONGEWALA_DURATION_SEC
+            : KARGIL_DURATION_SEC;
         // Keep timeline clock synced to wall time during 50ms impact freeze
-        this.kargilTime = Math.min(KARGIL_DURATION_SEC, this.kargilTime + clampedDt);
+        this.kargilTime = Math.min(maxDuration, this.kargilTime + clampedDt);
         this.scenarioElapsed += clampedDt;
       }
       this.updateCameraShakeAndFlash(clampedDt);

@@ -95,7 +95,7 @@ export const SCENE_IDS = [
   'SIM_SOLDIER_RELOAD', 'SIM_DOGFIGHT_JET_GIMBAL', 'SIM_TROOPS_SAM_CHAOS',
   'SIM_CHOPPER_MAYDAY', 'SIM_SHIP_SINKING', 'SIM_MEDIC_EVAC',
   'SIM_TANK_CREW', 'SIM_SOLDIER_ADVANCE', 'SIM_SATELLITE_STRIKE',
-  'SIM_NIGHT_VISION', 'SIM_DRONE_SWARM', 'SIM_NUKE_BUNKER', 'SIM_KARGIL_1999',
+  'SIM_NIGHT_VISION', 'SIM_DRONE_SWARM', 'SIM_NUKE_BUNKER', 'SIM_KARGIL_1999', 'SIM_LONGEWALA_1971',
   // 117–122 Borderlands 2.5D Directorial Cutscenes
   'CUTSCENE_FALLEN_BROTHER', 'CUTSCENE_HOME_FRONT_WAIT', 'CUTSCENE_LAST_TRANSMISSION',
   'CUTSCENE_EVAC_LAST_SEAT', 'CUTSCENE_WAR_ROOM_SATIRE', 'CUTSCENE_EMPTY_OUTPOST_DAWN',
@@ -285,6 +285,7 @@ const ROWS: Row[] = [
   ['SIM_DRONE_SWARM', 'LIVE_SIM', 'air_orbital', 'dusk', 6, 'Sim: Drone Swarm', 'SWARM DIVE · FLAK DEFENSE', 'kamikaze drone swarm diving through air-defense flak and SAM interceptors'],
   ['SIM_NUKE_BUNKER', 'LIVE_SIM', 'war_room_palace', 'night', 8, 'Sim: Nuke Bunker', 'STRATEGIC LAUNCH · SHOCKWAVE', '4-act nuclear launch bunker key-turn, missile ascent, reentry, and shockwave'],
   ['SIM_KARGIL_1999', 'LIVE_SIM', 'armor_mountain', 'dusk', 45.5, 'Kargil 1999: Continuous Level', 'ONE CONTINUOUS SIDE-SCROLLING LEVEL · 45.5S', 'continuous 9200px Zombotron-style Kargil 1999 cinematic mission from NH-1A convoy through Valley ambush, Gwalior Mirage scramble, high-altitude climb, Paveway II LGB strike on Pt 5060, and dawn victory'],
+  ['SIM_LONGEWALA_1971', 'LIVE_SIM', 'armor_mountain', 'night', 42.0, 'Longewala 1971: Desert Hold', 'ONE CONTINUOUS DESERT NIGHT LEVEL · 42.0S', 'continuous 8800px Thar desert Longewala 1971 battle from 23 Punjab outpost hold through midnight T-59 armor clash, Jalipa Hunter scramble, dune strike run, depot detonation, and dawn Tricolor'],
 
   // 117–122 Borderlands 2.5D Directorial Cutscenes
   ['CUTSCENE_FALLEN_BROTHER', 'DIRECTOR_CUTSCENES', 'aftermath_map', 'storm', 6, 'Cutscene: Fallen Brother', '3-CUT · MEMORIAL RIDGE', 'three-cut memorial cutscene: wide ash ridge silhouette, helmet and dog-tags close-up, slow pan into smoke'],

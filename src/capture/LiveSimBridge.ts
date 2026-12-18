@@ -1,6 +1,10 @@
 import { SoundEngine } from '../audio/SoundEngine';
 import { BattleEngine, WORLD_W } from '../sim/BattleEngine';
-import { KARGIL_DURATION_SEC, KARGIL_SLOWMO_SCALE } from '../sim/KargilLevel';
+import {
+  getContinuousCampaignSpec,
+  isContinuousCampaignSceneId,
+} from '../sim/continuousCampaigns';
+import type { ContinuousCampaignId } from '../sim/KargilLevel';
 import { BattleRenderer } from '../sim/Renderer';
 import { SCENARIOS } from '../sim/scenarios';
 import { isForgeSceneId, parseForgeSceneId, type SceneId } from '../sim/sceneCatalog';
@@ -371,8 +375,9 @@ function initializeSlot(slot: LiveSimSlot): void {
         break;
       }
 
-      case 'SIM_KARGIL_1999': {
-        engine.startKargilLevel();
+      case 'SIM_KARGIL_1999':
+      case 'SIM_LONGEWALA_1971': {
+        engine.startContinuousLevel(sceneId);
         break;
       }
 
@@ -520,9 +525,10 @@ export function renderLiveSimScene(
   );
   const targetSimT = resolveTargetSimTime(sceneId, t, effectiveDuration);
 
-  if (sceneId === 'SIM_KARGIL_1999') {
-    const clampedKargilT = Math.max(0, Math.min(KARGIL_DURATION_SEC, targetSimT));
-    const targetSteps = Math.max(0, Math.round(clampedKargilT / SIM_STEP_DT));
+  const continuousSpec = getContinuousCampaignSpec(sceneId);
+  if (continuousSpec) {
+    const clampedContinuousT = Math.max(0, Math.min(continuousSpec.durationSec, targetSimT));
+    const targetSteps = Math.max(0, Math.round(clampedContinuousT / SIM_STEP_DT));
     if (targetSteps < slot.stepCount) {
       initializeSlot(slot);
     }
@@ -560,7 +566,7 @@ export function renderLiveSimScene(
 
   const cw = ctx.canvas.width || 1080;
   const ch = ctx.canvas.height || 1920;
-  if (cw <= ch || sceneId === 'SIM_KARGIL_1999') {
+  if (cw <= ch || continuousSpec) {
     withRenderFrameRng(slot, targetSimT, () => {
       slot.renderer.render(ctx, slot.engine);
     });
@@ -610,6 +616,7 @@ export function renderLiveSimScene(
 }
 
 export interface KargilLiveTelemetry {
+  campaignId: ContinuousCampaignId;
   timeSec: number;
   camX: number;
   camY: number;
@@ -620,10 +627,14 @@ export interface KargilLiveTelemetry {
   laserLocked: boolean;
 }
 
-export function getKargilLiveTelemetry(cacheTag = 'preview'): KargilLiveTelemetry | null {
+export function getKargilLiveTelemetry(
+  cacheTag = 'preview',
+  campaignId?: ContinuousCampaignId,
+): KargilLiveTelemetry | null {
   let picked: LiveSimSlot | null = null;
   for (const [, slot] of slotCache) {
-    if (slot.sceneId !== 'SIM_KARGIL_1999') continue;
+    if (!isContinuousCampaignSceneId(slot.sceneId)) continue;
+    if (campaignId && slot.sceneId !== campaignId) continue;
     if (slot.key.startsWith(`${cacheTag}|`)) {
       picked = slot;
       break;
@@ -632,18 +643,24 @@ export function getKargilLiveTelemetry(cacheTag = 'preview'): KargilLiveTelemetr
       picked = slot;
     }
   }
-  if (!picked) return null;
+  if (!picked || !isContinuousCampaignSceneId(picked.sceneId)) return null;
+  const spec = getContinuousCampaignSpec(picked.sceneId);
+  if (!spec) return null;
   const e = picked.engine;
-  const inSlowMo = e.kargilTime >= 34.0 && e.kargilTime <= 38.8;
+  const inSlowMo =
+    e.kargilTime >= spec.slowMoStartSec && e.kargilTime <= spec.slowMoEndSec;
   const lead = e.units.find((u) => u.kargilRole === 'mirage_lead');
   return {
+    campaignId: picked.sceneId,
     timeSec: e.kargilTime,
     camX: e.camera.x,
     camY: e.camera.y,
     zoom: e.camera.zoom,
-    timeScale: inSlowMo ? KARGIL_SLOWMO_SCALE : 1,
+    timeScale: inSlowMo ? spec.slowMoScale : 1,
     activeUnits: e.units.filter((u) => u.alive).length,
-    lgbReleased: lead ? lead.carriedOrdnance === null : e.kargilTime >= 34.45,
+    lgbReleased: lead
+      ? lead.carriedOrdnance === null
+      : e.kargilTime >= spec.ordnanceReleaseSec,
     laserLocked: e.kargilLaser.active,
   };
 }

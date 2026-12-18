@@ -1640,6 +1640,20 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onClick={() => {
+                  setProductionSceneRequest((prev) => ({
+                    sceneId: 'SIM_LONGEWALA_1971',
+                    nonce: (prev?.nonce ?? 0) + 1,
+                  }));
+                  setProductionOpen(true);
+                }}
+                className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-orange-400/90 hover:bg-orange-300 text-slate-950 text-xs font-semibold flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Target className="w-3.5 h-3.5" />
+                <span>Longewala 1971</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setProductionOpen(true)}
                 className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >

@@ -120,7 +120,15 @@ import {
 } from '../capture/YouTubeQueuePackage';
 import { SoundEngine, resolveSceneSfxTier, type AudioPresetId } from '../audio/SoundEngine';
 import { Check, Copy, Download, FileJson, Grid, RotateCw, X } from 'lucide-react';
-import { KARGIL_DURATION_SEC, scheduleKargilAudioTrack } from '../sim/KargilLevel';
+import {
+  CONTINUOUS_CAMPAIGNS,
+  STUDIO_SEQUENCE_TEMPLATES,
+  getContinuousCampaignSpec,
+  isContinuousCampaignSceneId,
+  scheduleContinuousCampaignAudio,
+  type StudioSequenceTemplate,
+} from '../sim/continuousCampaigns';
+import type { ContinuousCampaignId } from '../sim/KargilLevel';
 import {
   BeatTimelineScrubber,
   type BeatTimelineScrubberHandle,
@@ -1043,18 +1051,18 @@ export function ProductionTab({
       }
       const sDef = getSceneById(sceneId);
       const dur = resolvePacedDuration(sDef.durationSec, pacingRef.current);
-      const cycleKey =
-        sDef.id === 'SIM_KARGIL_1999'
-          ? `${sceneId}:${playbackSpeedRef.current}`
-          : `${sceneId}:${pacingRef.current}`;
+      const cycleKey = isContinuousCampaignSceneId(sDef.id)
+        ? `${sceneId}:${playbackSpeedRef.current}`
+        : `${sceneId}:${pacingRef.current}`;
       if (singleSfxCycleRef.current !== cycleKey) {
         singleSfxCycleRef.current = cycleKey;
         sound.stopAllSfx();
         sound.setMuted(false);
         sound.setNoVoSfxBoost(true);
         const remainingDur = Math.max(0.4, dur - t);
-        if (sDef.id === 'SIM_KARGIL_1999') {
-          scheduleKargilAudioTrack(
+        if (isContinuousCampaignSceneId(sDef.id)) {
+          scheduleContinuousCampaignAudio(
+            sDef.id,
             sound,
             actx.currentTime + 0.01,
             remainingDur,
@@ -1156,7 +1164,7 @@ export function ProductionTab({
         if (playingRef.current) {
           const prev = timeRef.current;
           const speedMult =
-            mode === 'scene' && sceneId === 'SIM_KARGIL_1999'
+            mode === 'scene' && isContinuousCampaignSceneId(sceneId)
               ? playbackSpeedRef.current
               : 1;
           const next = (prev + dt * speedMult) % Math.max(0.5, total);
@@ -1939,21 +1947,45 @@ export function ProductionTab({
     setMode('scene');
     setSceneId(initialSceneRequest.sceneId);
     setTheaterId('ladakh');
+    const continuousSpec = getContinuousCampaignSpec(initialSceneRequest.sceneId);
+    if (continuousSpec) {
+      applyThemesUpdate({
+        blue: countryToFactionTheme(continuousSpec.defaultBlueIso),
+        red: countryToFactionTheme(continuousSpec.defaultRedIso),
+      });
+    }
     timeRef.current = 0;
     singleSfxCycleRef.current = '';
     setPlaying(true);
-  }, [open, initialSceneRequest, stopPreviewVo]);
+  }, [open, initialSceneRequest, stopPreviewVo, applyThemesUpdate]);
 
-  const handleOpenKargilLevel = useCallback(() => {
-    stopPreviewVo(true);
-    setMode('scene');
-    setSceneId('SIM_KARGIL_1999');
-    setTheaterId('ladakh');
-    timeRef.current = 0;
-    singleSfxCycleRef.current = '';
-    setPlaying(true);
-    setStatus('Loaded Kargil 1999 Continuous Zombotron Level (45.5s)');
-  }, [stopPreviewVo]);
+  const handleOpenContinuousCampaign = useCallback(
+    (campaignId: ContinuousCampaignId) => {
+      const spec = CONTINUOUS_CAMPAIGNS[campaignId];
+      stopPreviewVo(true);
+      setMode('scene');
+      setSceneId(campaignId);
+      setTheaterId('ladakh');
+      applyThemesUpdate({
+        blue: countryToFactionTheme(spec.defaultBlueIso),
+        red: countryToFactionTheme(spec.defaultRedIso),
+      });
+      timeRef.current = 0;
+      singleSfxCycleRef.current = '';
+      setPlaying(true);
+      setStatus(`Loaded ${spec.title} Continuous Level (${spec.durationSec.toFixed(1)}s)`);
+    },
+    [stopPreviewVo, applyThemesUpdate],
+  );
+
+  const handleApplyCampaignTemplate = useCallback(
+    (template: StudioSequenceTemplate) => {
+      lastAutoJsonRef.current = template.manifestJson.trim();
+      setPastedScript(template.manifestJson);
+      loadTimelineFromText(template.manifestJson);
+    },
+    [loadTimelineFromText],
+  );
 
   const handleChangeAspectRatio = useCallback((nextRatio: AspectRatioMode) => {
     aspectRatioRef.current = nextRatio;
@@ -2626,9 +2658,10 @@ export function ProductionTab({
                 </button>
               </div>
 
-              {mode === 'scene' && sceneId === 'SIM_KARGIL_1999' ? (
+              {mode === 'scene' && isContinuousCampaignSceneId(sceneId) ? (
                 <KargilDebugToolbar
                   ref={kargilToolbarRef}
+                  campaignId={sceneId}
                   playing={playing}
                   speed={playbackSpeed}
                   aspectRatio={aspectRatio}
@@ -2646,7 +2679,8 @@ export function ProductionTab({
                     stopPreviewVo();
                   }}
                   onSeek={(nextTime) => {
-                    const clamped = Math.min(Math.max(0, KARGIL_DURATION_SEC), Math.max(0, nextTime));
+                    const maxDur = getContinuousCampaignSpec(sceneId)?.durationSec ?? 45.5;
+                    const clamped = Math.min(Math.max(0, maxDur), Math.max(0, nextTime));
                     timeRef.current = clamped;
                     singleSfxCycleRef.current = '';
                     previewSoundRef.current?.stopAllSfx();
@@ -2759,30 +2793,81 @@ export function ProductionTab({
             {/* STEP 1: PASTE JSON / PICK SCENES */}
             {activeTab === 'build' && (
               <div className="space-y-4">
-                {/* Featured Continuous Zombotron Level Quick-Launch */}
-                <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/35 bg-amber-950/20 px-3.5 py-2.5">
-                  <div className="min-w-0">
-                    <h3 className="text-xs font-semibold text-amber-200">
-                      Kargil 1999 · Continuous Zombotron Level (45.5s)
-                    </h3>
-                    <p className="text-[11px] text-slate-400">
-                      Single unbroken 9200px mountain corridor · Catmull-Rom camera · Paveway II parented release
-                    </p>
+                {/* One-Click Campaign Templates (Continuous Levels + Documentary Storyboards) */}
+                <section className="space-y-3 rounded-xl border border-amber-400/30 bg-amber-950/15 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-semibold text-amber-200">
+                        One-Click Campaign Templates
+                      </h3>
+                      <p className="text-[11px] text-slate-400">
+                        Launch an unbroken continuous battle level or pre-built multi-beat documentary storyboard
+                      </p>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    disabled={exporting}
-                    onClick={handleOpenKargilLevel}
-                    className={`min-h-[36px] shrink-0 whitespace-nowrap rounded-lg px-3.5 text-xs font-semibold transition ${
-                      mode === 'scene' && sceneId === 'SIM_KARGIL_1999'
-                        ? 'bg-amber-400 text-slate-950'
-                        : 'border border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/35'
-                    } disabled:opacity-40`}
-                  >
-                    {mode === 'scene' && sceneId === 'SIM_KARGIL_1999'
-                      ? 'Active on Stage'
-                      : 'Launch Kargil 1999 (45.5s)'}
-                  </button>
+
+                  {/* Continuous Side-Scrolling Levels */}
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {(Object.values(CONTINUOUS_CAMPAIGNS)).map((camp) => {
+                      const isActive = mode === 'scene' && sceneId === camp.id;
+                      return (
+                        <div
+                          key={camp.id}
+                          className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 ${
+                            isActive
+                              ? 'border-amber-400/70 bg-amber-500/15'
+                              : 'border-white/10 bg-black/35'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-semibold text-amber-100">
+                              {camp.title} · {camp.durationSec.toFixed(1)}s
+                            </div>
+                            <div className="truncate text-[10px] text-slate-400">
+                              {camp.subtitle}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={exporting}
+                            onClick={() => handleOpenContinuousCampaign(camp.id)}
+                            className={`min-h-[32px] shrink-0 whitespace-nowrap rounded-md px-2.5 text-[11px] font-semibold transition ${
+                              isActive
+                                ? 'bg-amber-400 text-slate-950'
+                                : 'border border-amber-400/45 bg-amber-500/20 text-amber-100 hover:bg-amber-500/35'
+                            } disabled:opacity-40`}
+                          >
+                            {isActive ? 'Active' : 'Launch'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Multi-Beat Documentary Storyboard Templates */}
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {STUDIO_SEQUENCE_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        disabled={exporting}
+                        onClick={() => handleApplyCampaignTemplate(tpl)}
+                        className="group flex flex-col justify-between gap-1 rounded-lg border border-white/10 bg-black/30 px-3 py-2 text-left transition hover:border-sky-400/45 hover:bg-sky-950/25 disabled:opacity-40"
+                      >
+                        <div className="flex w-full items-center justify-between gap-2">
+                          <span className="truncate text-[11px] font-semibold text-slate-100 group-hover:text-sky-200">
+                            {tpl.title}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] text-sky-300 tabular-nums">
+                            {tpl.tag}
+                          </span>
+                        </div>
+                        <span className="line-clamp-1 text-[10px] text-slate-400">
+                          {tpl.summary}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
                 </section>
 
                 {/* Screenplay / JSON Manifest Paste */}

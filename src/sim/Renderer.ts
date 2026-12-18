@@ -2,6 +2,7 @@ import { BattleEngine, CAMERA_PIVOT_Y, CANVAS_H, CANVAS_W, WORLD_W } from './Bat
 import { drawCountryRoundel, resolveCountryHardware } from './countryHardware';
 import { drawMastFlag, drawMountedFlag, drawTurretFlag } from './factionFlags';
 import { getKargilDynamicPalette } from './KargilLevel';
+import { getLongewalaDynamicPalette } from './LongewalaLevel';
 import {
   getDestroyerRigImages,
   getFighterAirframeImage,
@@ -291,9 +292,13 @@ export class BattleRenderer {
     }
 
     if (engine.kargilMode) {
+      const pal =
+        engine.continuousCampaignId === 'SIM_LONGEWALA_1971'
+          ? getLongewalaDynamicPalette(engine.kargilTime, s.palette)
+          : getKargilDynamicPalette(engine.kargilTime, s.palette);
       return {
         ...s,
-        palette: getKargilDynamicPalette(engine.kargilTime, s.palette),
+        palette: pal,
       };
     }
 
@@ -770,19 +775,32 @@ export class BattleRenderer {
       if (engine.kargilEndCardAlpha > 0.01) {
         ctx.save();
         ctx.globalAlpha = engine.kargilEndCardAlpha;
-        const cardY = ch * 0.24;
-        const titleSize = Math.round(isWide ? ch * 0.044 : ch * 0.031);
-        ctx.font = `800 ${titleSize}px "JetBrains Mono", "Barlow Condensed", monospace`;
+        const line1 = engine.kargilEndTitleLine1 || '26 JUL 1999';
+        const line2 = engine.kargilEndTitleLine2 || 'PEAKS RECLAIMED';
+        const line1Size = Math.round(isWide ? ch * 0.032 : ch * 0.021);
+        const line2Size = Math.round(isWide ? ch * 0.048 : ch * 0.031);
+        const line1Y = ch * (isWide ? 0.19 : 0.21);
+        const line2Y = line1Y + line2Size * 1.24;
+        const maxTitleW = cw * 0.86;
+
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.88)';
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.9)';
         ctx.shadowBlur = 14;
-        ctx.strokeStyle = 'rgba(4, 7, 14, 0.92)';
-        ctx.lineWidth = Math.max(4, titleSize * 0.15);
-        const title = '26 JUL 1999 // PEAKS RECLAIMED';
-        ctx.strokeText(title, cw * 0.5, cardY);
+
+        ctx.font = `800 ${line1Size}px "JetBrains Mono", "Barlow Condensed", monospace`;
+        ctx.strokeStyle = 'rgba(4, 7, 14, 0.94)';
+        ctx.lineWidth = Math.max(4, line1Size * 0.16);
+        ctx.strokeText(line1, cw * 0.5, line1Y, maxTitleW);
+        ctx.fillStyle = '#f5c542';
+        ctx.fillText(line1, cw * 0.5, line1Y, maxTitleW);
+
+        ctx.font = `900 ${line2Size}px "JetBrains Mono", "Barlow Condensed", monospace`;
+        ctx.strokeStyle = 'rgba(4, 7, 14, 0.94)';
+        ctx.lineWidth = Math.max(5, line2Size * 0.16);
+        ctx.strokeText(line2, cw * 0.5, line2Y, maxTitleW);
         ctx.fillStyle = '#f8fafc';
-        ctx.fillText(title, cw * 0.5, cardY);
+        ctx.fillText(line2, cw * 0.5, line2Y, maxTitleW);
         ctx.restore();
       }
     }
@@ -980,8 +998,19 @@ export class BattleRenderer {
     const isNeon = stylePreset === 'BLOOD_DRAGON_NEON';
     const isWarDoc = stylePreset === 'WAR_DOC_MUTED';
     const isInk = stylePreset === 'BORDERLANDS_INK';
+    const isFlir = stylePreset === 'FLIR_RECON';
 
-    const farStep = s.id === 'city_skyline' ? 95 : s.id === 'ladakh' || s.id === 'antarctica' ? 170 : s.id === 'hormuz' ? 240 : 130;
+    const isDesertCampaign = engine?.continuousCampaignId === 'SIM_LONGEWALA_1971';
+    const farStep =
+      s.id === 'city_skyline'
+        ? 95
+        : isDesertCampaign
+          ? 210
+          : s.id === 'ladakh' || s.id === 'antarctica'
+            ? 200
+            : s.id === 'hormuz'
+              ? 240
+              : 130;
     const farMinX = Math.floor((-offsetFar - 500) / farStep) * farStep;
     const farMaxX = Math.ceil((-offsetFar + cw + 500) / farStep) * farStep;
 
@@ -993,6 +1022,15 @@ export class BattleRenderer {
     ctx.moveTo(farMinX - 200, base + Math.max(320, ch));
 
     const farPts: Array<[number, number]> = [];
+    const alpinePeaks: Array<{
+      x: number;
+      y: number;
+      leftX: number;
+      leftY: number;
+      rightX: number;
+      rightY: number;
+      height: number;
+    }> = [];
     if (isNeon) {
       for (let x = farMinX; x <= farMaxX; x += 140) {
         const peakH = (135 + Math.abs(Math.sin(x * 0.019)) * 210) * ridgeScale;
@@ -1009,11 +1047,46 @@ export class BattleRenderer {
         ctx.lineTo(x + 74, base - h);
         ctx.lineTo(x + 74, base - 40 * ridgeScale);
       }
+    } else if (isDesertCampaign) {
+      // Sweeping Thar desert mesas & rolling wind-carved sand ridges
+      for (let x = farMinX; x <= farMaxX; x += 210) {
+        const wave = Math.sin(x * 0.008) * 34 + Math.cos(x * 0.021) * 18;
+        const crestH = (92 + wave) * ridgeScale;
+        const shoulderH = (58 + Math.sin(x * 0.015 + 1.2) * 22) * ridgeScale;
+        ctx.lineTo(x + 35, base - shoulderH);
+        ctx.lineTo(x + 115, base - crestH);
+        ctx.lineTo(x + 165, base - crestH * 0.88);
+      }
     } else if (s.id === 'ladakh' || s.id === 'antarctica') {
-      for (let x = farMinX; x <= farMaxX; x += 170) {
-        const peakH = (165 + Math.abs(Math.cos(x * 0.017)) * 215) * ridgeScale;
-        ctx.lineTo(x, base - peakH);
-        ctx.lineTo(x + 85, base - peakH * 0.45);
+      // Irregular jagged alpine peaks with shoulders and sub-crags
+      for (let x = farMinX; x <= farMaxX; x += 200) {
+        const n1 = Math.sin(x * 0.013 + 0.4);
+        const n2 = Math.cos(x * 0.031 - 0.7);
+        const n3 = Math.sin(x * 0.067 + 1.9);
+        const peakX = x + 68 + n2 * 34;
+        const peakH = (210 + Math.abs(n1) * 175 + Math.max(0, n3) * 65) * ridgeScale;
+        const peakY = base - peakH;
+        const leftShoulderX = x + 12 + n3 * 14;
+        const leftShoulderY = base - peakH * (0.58 + 0.14 * n1);
+        const rightShoulderX = peakX + 52 + n1 * 18;
+        const rightShoulderY = base - peakH * (0.64 - 0.12 * n2);
+        const saddleX = x + 178 + n3 * 18;
+        const saddleY = base - (75 + Math.abs(n2) * 55) * ridgeScale;
+
+        ctx.lineTo(leftShoulderX, leftShoulderY);
+        ctx.lineTo(peakX, peakY);
+        ctx.lineTo(rightShoulderX, rightShoulderY);
+        ctx.lineTo(saddleX, saddleY);
+
+        alpinePeaks.push({
+          x: peakX,
+          y: peakY,
+          leftX: leftShoulderX,
+          leftY: leftShoulderY,
+          rightX: rightShoulderX,
+          rightY: rightShoulderY,
+          height: peakH,
+        });
       }
     } else if (s.id === 'hormuz') {
       for (let x = farMinX; x <= farMaxX; x += 240) {
@@ -1031,6 +1104,54 @@ export class BattleRenderer {
     ctx.closePath();
     ctx.fill();
 
+    // Snow caps & sunlit alpine facets on tall jagged peaks
+    if (alpinePeaks.length > 0 && !isNeon && !isFlir) {
+      const nightAlpha = engine?.kargilSkyNightAlpha ?? 0;
+      const dawnAlpha = engine?.kargilDawnAlpha ?? 0;
+      const snowMain =
+        dawnAlpha > 0.2
+          ? '#fde68a'
+          : nightAlpha > 0.45
+            ? 'rgba(148, 163, 184, 0.46)'
+            : 'rgba(226, 232, 240, 0.86)';
+      const snowShade =
+        dawnAlpha > 0.2
+          ? 'rgba(180, 145, 165, 0.58)'
+          : nightAlpha > 0.45
+            ? 'rgba(71, 85, 105, 0.42)'
+            : 'rgba(148, 163, 184, 0.62)';
+
+      for (const pk of alpinePeaks) {
+        if (pk.height < 210 * ridgeScale) continue;
+        const capFrac = 0.34;
+        const lx = pk.x + (pk.leftX - pk.x) * capFrac;
+        const ly = pk.y + (pk.leftY - pk.y) * capFrac;
+        const rx = pk.x + (pk.rightX - pk.x) * (capFrac * 1.15);
+        const ry = pk.y + (pk.rightY - pk.y) * (capFrac * 1.15);
+        const ridgeMidX = pk.x + (rx - lx) * 0.08;
+        const ridgeMidY = Math.max(ly, ry) - 10 * ridgeScale;
+
+        // Bright snow-covered upper summit flank
+        ctx.fillStyle = snowMain;
+        ctx.beginPath();
+        ctx.moveTo(pk.x, pk.y);
+        ctx.lineTo(lx, ly);
+        ctx.lineTo(pk.x - (pk.x - lx) * 0.25, ly + 10 * ridgeScale);
+        ctx.lineTo(ridgeMidX, ridgeMidY);
+        ctx.closePath();
+        ctx.fill();
+
+        // Shaded leeward snow apron
+        ctx.fillStyle = snowShade;
+        ctx.beginPath();
+        ctx.moveTo(pk.x, pk.y);
+        ctx.lineTo(ridgeMidX, ridgeMidY);
+        ctx.lineTo(rx, ry);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
     if (isNeon) {
       ctx.strokeStyle = '#ff2a85';
       ctx.lineWidth = 2.4;
@@ -1046,19 +1167,25 @@ export class BattleRenderer {
         ctx.lineTo(px + 95, base + 20);
         ctx.stroke();
       }
-    } else if (isInk) {
+    } else if (isInk && !isDesertCampaign) {
       ctx.strokeStyle = '#090d16';
       ctx.lineWidth = 3;
       ctx.stroke();
     }
     ctx.restore();
 
-    // Horizon atmospheric fog haze band
-    ctx.fillStyle = s.palette.fogColor;
-    ctx.fillRect(0, horizonY - 260, cw, 340);
+    // Soft vertical horizon atmospheric mist gradient (never a hard horizontal band)
+    if (s.palette.fogColor && s.palette.fogColor !== 'rgba(0, 0, 0, 0)') {
+      const fogGrad = ctx.createLinearGradient(0, horizonY - 260, 0, horizonY + 80);
+      fogGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      fogGrad.addColorStop(0.65, s.palette.fogColor);
+      fogGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = fogGrad;
+      ctx.fillRect(0, horizonY - 260, cw, 340);
+    }
 
     // Layer 2 (0.6x): Midground Ridges, Distant SAM / Radar Silhouettes & Rising Smoke Plumes
-    const midStep = s.id === 'city_skyline' ? 120 : isNeon ? 110 : 95;
+    const midStep = s.id === 'city_skyline' ? 120 : isDesertCampaign ? 150 : isNeon ? 110 : 95;
     const midMinX = Math.floor((-offsetMid - 500) / midStep) * midStep;
     const midMaxX = Math.ceil((-offsetMid + cw + 500) / midStep) * midStep;
 
@@ -1080,6 +1207,19 @@ export class BattleRenderer {
         ctx.lineTo(x, base - h);
         ctx.lineTo(x + 92, base - h);
         ctx.lineTo(x + 92, base - 25);
+      }
+    } else if (isDesertCampaign) {
+      for (let x = midMinX; x <= midMaxX; x += 150) {
+        const duneY = base - (55 + Math.sin(x * 0.012 + 0.5) * 32 + Math.cos(x * 0.025) * 14) * ridgeScale;
+        ctx.lineTo(x, duneY);
+      }
+    } else if (s.id === 'ladakh' || s.id === 'antarctica') {
+      for (let x = midMinX; x <= midMaxX; x += 95) {
+        const ridgeJag =
+          92 +
+          Math.abs(Math.sin(x * 0.019 + 0.8)) * 84 +
+          Math.cos(x * 0.047) * 28;
+        ctx.lineTo(x, base - ridgeJag * ridgeScale);
       }
     } else {
       for (let x = midMinX; x <= midMaxX; x += 95) {
@@ -1279,8 +1419,38 @@ export class BattleRenderer {
     ctx.closePath();
     ctx.fill();
 
-    // Kargil Continuous Theater Surface Markings: NH-1A Asphalt Highway (0..1860) + Gwalior Runway (3960..5320)
-    if (engine.kargilMode) {
+    // Continuous Theater Surface Markings: Kargil NH-1A + Gwalior Runway OR Longewala Desert Track + Jalipa PSP Strip
+    if (engine.kargilMode && engine.continuousCampaignId === 'SIM_LONGEWALA_1971') {
+      // 1. Desert compacted track across Thar sector (0..1850)
+      ctx.fillStyle = '#785a3a';
+      ctx.beginPath();
+      for (let x = -200; x <= 1850; x += 20) {
+        const y = engine.getGroundY(Math.max(0, x)) - 1;
+        if (x === -200) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      for (let x = 1850; x >= -200; x -= 20) {
+        const y = engine.getGroundY(Math.max(0, x)) + 14;
+        ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      // 2. Jalipa Forward Strip Steel-Plank PSP Runway Apron (3940..5320)
+      const rwY = engine.getGroundY(4600);
+      ctx.fillStyle = '#27303f';
+      ctx.fillRect(3940, rwY - 1, 1380, 16);
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.72)';
+      for (let rx = 4010; rx < 5270; rx += 68) {
+        ctx.fillRect(rx, rwY + 5, 32, 3);
+      }
+      for (const lx of [3980, 4280, 4580, 4880, 5220]) {
+        ctx.fillStyle = 'rgba(251, 146, 60, 0.9)';
+        ctx.beginPath();
+        ctx.arc(lx, rwY - 3, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (engine.kargilMode) {
       // 1. NH-1A Highway asphalt ribbon hugging sloped valley terrain
       ctx.fillStyle = '#1e293b';
       ctx.beginPath();
