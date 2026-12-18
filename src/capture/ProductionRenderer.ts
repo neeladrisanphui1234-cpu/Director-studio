@@ -50,6 +50,13 @@ import {
   type SceneId,
 } from '../sim/sceneCatalog';
 import { computeVoxGlobeCamera, renderVoxGlobeMapBeat } from '../sim/worldMapData';
+import {
+  KARGIL_BEATS,
+  KARGIL_DURATION_SEC,
+  KARGIL_LGB_IMPACT_T,
+  KARGIL_LGB_RELEASE_T,
+  scheduleKargilAudioTrack,
+} from '../sim/KargilLevel';
 import { disposeLiveSimCache, isLiveSimScene, renderLiveSimScene } from './LiveSimBridge';
 
 export type ProductionThemes = Record<Faction, FactionTheme>;
@@ -117,6 +124,9 @@ export function resolvePacedDuration(
   pacing: PacingPresetId = 'standard',
   voBufferDurationSec?: number,
 ): number {
+  if (baseDurationSec >= KARGIL_DURATION_SEC - 0.1) {
+    return KARGIL_DURATION_SEC;
+  }
   const preset = PACING_PRESETS[pacing] ?? PACING_PRESETS.standard;
   const norm = Math.max(0, Math.min(1, (baseDurationSec - 5) / 3));
   let target = preset.minSec + norm * (preset.maxSec - preset.minSec);
@@ -127,6 +137,9 @@ export function resolvePacedDuration(
 }
 
 export function resolveShotDuration(shot: ShotCue, pacing: PacingPresetId = 'standard'): number {
+  if (shot.sceneId === 'SIM_KARGIL_1999') {
+    return KARGIL_DURATION_SEC;
+  }
   const voMin =
     shot.voBuffer?.duration && shot.voBuffer.duration > 0 ? shot.voBuffer.duration + 0.25 : 0;
   if (shot.explicitDuration && typeof shot.durationSec === 'number') {
@@ -150,6 +163,9 @@ export function resolveShotDuration(shot: ShotCue, pacing: PacingPresetId = 'sta
 
 export function applyPacingToShots(shots: ShotCue[], pacing: PacingPresetId): ShotCue[] {
   return shots.map((shot) => {
+    if (shot.sceneId === 'SIM_KARGIL_1999') {
+      return { ...shot, durationSec: KARGIL_DURATION_SEC, explicitDuration: true };
+    }
     if (shot.explicitDuration && typeof shot.durationSec === 'number') {
       const clamped = Math.max(0.5, Math.min(12.0, shot.durationSec));
       const finalDur =
@@ -1354,15 +1370,20 @@ function drawBaseSceneWithOverlays(
   const def = getSceneById(effectiveSceneId, effectiveSpec);
   const pacing = opts.pacing ?? 'standard';
   const preset = PACING_PRESETS[pacing] ?? PACING_PRESETS.standard;
-  const effectiveDuration = Math.max(
-    0.5,
-    opts.durationOverride ?? resolvePacedDuration(def.durationSec, pacing),
-  );
-  // Scale internal animation timeline cleanly with pacing without changing shot duration or caption sync
-  const animT = Math.max(0, t) * preset.motionScale;
-  const animDur = effectiveDuration * preset.motionScale;
+  const isKargilContinuous = effectiveSceneId === 'SIM_KARGIL_1999';
+  const effectiveDuration = isKargilContinuous
+    ? KARGIL_DURATION_SEC
+    : Math.max(
+        0.5,
+        opts.durationOverride ?? resolvePacedDuration(def.durationSec, pacing),
+      );
+  // Scale internal animation timeline cleanly with pacing without distorting Kargil continuous clock
+  const timeMult = isKargilContinuous ? 1 : preset.motionScale;
+  const animT = Math.max(0, t) * timeMult;
+  const animDur = effectiveDuration * timeMult;
   const clipSliceStart = Math.max(0, opts.clipStartSec ?? 0);
   const hasExplicitSlice =
+    !isKargilContinuous &&
     effectiveSceneId !== 'VIDEO_CLIP' &&
     (clipSliceStart > 0 || (typeof opts.clipEndSec === 'number' && opts.clipEndSec > clipSliceStart));
   const sceneAnimT = hasExplicitSlice ? clipSliceStart + animT : animT;
@@ -1606,21 +1627,23 @@ function drawBaseSceneWithOverlays(
       const isPaperBeat = Boolean(activeNewspaperSpec);
       const isChartBeat = Boolean(activeChartSpec);
       applyCinematicGrade(ctx, w, h, sceneAnimT, {
-        intensity: isPaperBeat ? 0.34 : isChartBeat ? 0.62 : 0.88,
-        threatWarmth: isPaperBeat || isChartBeat ? 0 : 0.34,
+        intensity: isPaperBeat || isKargilContinuous ? 0.34 : isChartBeat ? 0.62 : 0.88,
+        threatWarmth: isPaperBeat || isChartBeat || isKargilContinuous ? 0 : 0.34,
         stylePreset: activeStyle,
         beatGrade: opts.grade,
-        lightShafts: !isPaperBeat && !isChartBeat && !opts.mapSpec,
+        lightShafts: !isPaperBeat && !isChartBeat && !opts.mapSpec && !isKargilContinuous,
       });
     } finally {
       ctx.restore();
       resetCanvasContext(ctx, w, h, false);
     }
 
-    if (burnInCaptions && (title || subtitle)) {
-      drawShortsVoCaption(ctx, title, subtitle, themes, w, h, activeCaptionPos);
+    if (!isKargilContinuous) {
+      if (burnInCaptions && (title || subtitle)) {
+        drawShortsVoCaption(ctx, title, subtitle, themes, w, h, activeCaptionPos);
+      }
+      drawVoxFactionBadges(ctx, vox.badgeStyle, themes, vox.theaterLabel, w, h);
     }
-    drawVoxFactionBadges(ctx, vox.badgeStyle, themes, vox.theaterLabel, w, h);
   } finally {
     ctx.restore();
     resetCanvasContext(ctx, w, h, false);
@@ -2124,6 +2147,22 @@ export function collectTimelineExportEvents(
 
     push(beatStart, 'beat_cut', i + 1, effectiveId, def.label, 3);
 
+    if (effectiveId === 'SIM_KARGIL_1999') {
+      for (const kb of KARGIL_BEATS) {
+        if (kb.startSec > 0) {
+          push(beatStart + kb.startSec, 'beat_cut', i + 1, effectiveId, kb.label, 3);
+        }
+      }
+      push(beatStart + 1.8, 'cannon_fire', i + 1, effectiveId, 'Artillery harassment shell on NH-1A', 2);
+      push(beatStart + 9.2, 'missile_launch', i + 1, effectiveId, 'Stinger MANPADS launch over gorge', 2);
+      push(beatStart + 11.4, 'intercept_blast', i + 1, effectiveId, 'Mi-17 chopper struck over valley', 1);
+      push(beatStart + KARGIL_LGB_RELEASE_T, 'missile_launch', i + 1, effectiveId, 'Paveway II LGB released from Mirage 2000', 2);
+      push(beatStart + KARGIL_LGB_IMPACT_T, 'intercept_blast', i + 1, effectiveId, 'Pt 5060 Bunker direct impact & hit-stop', 1);
+      push(beatStart + 41.5, 'flag_plant', i + 1, effectiveId, 'Indian Tricolor raised on Tololing Ridge', 2);
+      beatStart += beatDur;
+      continue;
+    }
+
     if (isNewspaperSceneId(effectiveId)) {
       push(beatStart + Math.min(beatDur * 0.65, 0.42), 'newspaper_slam', i + 1, effectiveId, 'Broadsheet slam & underline', 1);
     }
@@ -2466,7 +2505,11 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
               ? 'defcon'
               : shot.sfx;
       const meta = resolveSceneSfxTier(def.archetype, def.id, mapSfx);
-      sound.scheduleSceneSfx(def.archetype, def.id, beatStart, beatDur, i === 0, mapSfx, meta.tier);
+      if (def.id === 'SIM_KARGIL_1999') {
+        scheduleKargilAudioTrack(sound, beatStart, beatDur);
+      } else {
+        sound.scheduleSceneSfx(def.archetype, def.id, beatStart, beatDur, i === 0, mapSfx, meta.tier);
+      }
 
       const effectiveTail = shot.ambientTail ?? meta.ambientTail;
       if (effectiveTail !== 'none') {

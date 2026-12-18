@@ -1,5 +1,13 @@
 import { SoundEngine } from '../audio/SoundEngine';
 import { DEFAULT_FACTION_THEMES } from './factionThemes';
+import {
+  KARGIL_DURATION_SEC,
+  KARGIL_WORLD_W,
+  KargilLevelController,
+  getKargilTerrainY,
+  type KargilEngineHost,
+  type KargilLaserDesignator,
+} from './KargilLevel';
 import { SCENARIOS, SCENARIO_ORDER } from './scenarios';
 import {
   FORGE_MAPS,
@@ -217,7 +225,25 @@ export class BattleEngine {
   public autoCycleEnabled = true;
   public suppressStrayTracers = false;
 
+  public worldWidth = WORLD_W;
+  public weaponsHold = false;
+  public kargilMode = false;
+  public kargilTime = 0;
+  public kargilCaption = '';
+  public kargilLaser: KargilLaserDesignator = {
+    active: false,
+    fromX: 0,
+    fromY: 0,
+    toX: 0,
+    toY: 0,
+    pulse: 0,
+  };
+  public kargilSkyNightAlpha = 0;
+  public kargilDawnAlpha = 0;
+  public kargilEndCardAlpha = 0;
+
   private nextId = 1;
+  private kargilController: KargilLevelController | null = null;
   private groundSamples: number[] = [];
   private reinforcementTimer = 0;
   private lastGunCueTime = -1;
@@ -597,8 +623,11 @@ export class BattleEngine {
   }
 
   public getGroundY(x: number): number {
-    const clampedX = Math.max(0, Math.min(WORLD_W, x));
-    const t = (clampedX / WORLD_W) * (this.groundSamples.length - 1);
+    if (this.kargilMode) {
+      return getKargilTerrainY(x, this.scenario.groundBaseY);
+    }
+    const clampedX = Math.max(0, Math.min(this.worldWidth, x));
+    const t = (clampedX / this.worldWidth) * (this.groundSamples.length - 1);
     const i0 = Math.floor(t);
     const i1 = Math.min(this.groundSamples.length - 1, i0 + 1);
     const frac = t - i0;
@@ -766,10 +795,108 @@ export class BattleEngine {
     }
   }
 
+  public startKargilLevel(): void {
+    const idx = SCENARIO_ORDER.indexOf('ladakh');
+    if (idx !== -1) this.scenarioIndex = idx;
+    this.loadScenario('ladakh', { spawnForces: false });
+    this.kargilMode = true;
+    this.kargilTime = 0;
+    this.kargilCaption = '';
+    this.kargilLaser = { active: false, fromX: 0, fromY: 0, toX: 0, toY: 0, pulse: 0 };
+    this.kargilSkyNightAlpha = 0;
+    this.kargilDawnAlpha = 0;
+    this.kargilEndCardAlpha = 0;
+    this.worldWidth = KARGIL_WORLD_W;
+    this.weaponsHold = true;
+    this.autoCycleEnabled = false;
+    this.props = [];
+    this.buildings = [];
+    this.cars = [];
+    this.craters = [];
+    this.units = [];
+    this.projectiles = [];
+    this.particles = [];
+    this.shockwaves = [];
+    this.decoyFlares = [];
+    this.dynamicLights = [];
+    this.callouts = [];
+    this.pendingDecals = [];
+    this.scenario = {
+      ...SCENARIOS.ladakh,
+      name: 'OP VIJAY // KARGIL 1999',
+      subtitle: 'CONTINUOUS 9200PX THEATER',
+      durationSec: KARGIL_DURATION_SEC,
+      groundBaseY: 980,
+    };
+    this.groundSamples = [];
+    const count = 461;
+    for (let i = 0; i < count; i++) {
+      const wx = (i / (count - 1)) * KARGIL_WORLD_W;
+      this.groundSamples.push(getKargilTerrainY(wx, 980));
+    }
+    this.initWeather();
+    this.kargilController = new KargilLevelController();
+    this.kargilController.resetAndPopulate(this as KargilEngineHost);
+    this.cameraMode = 'PAN_CLASH';
+    this.opticsMode = 'TAC_COLOR';
+    this.stylePreset = 'BORDERLANDS_INK';
+    this.cameraModeTransition.active = false;
+    this.transitionFlash = 0;
+    this.onScenarioChange?.(this.scenario);
+  }
+
+  public allocateId(): number {
+    return this.nextId++;
+  }
+
+  public triggerExternalExplosion(
+    x: number,
+    y: number,
+    radius: number,
+    damage: number,
+    attackerFaction: Faction,
+    traumaBoost: number,
+    heavy: boolean,
+  ): void {
+    this.detonateExplosion(x, y, radius, damage, attackerFaction, traumaBoost, false, heavy);
+  }
+
+  public spawnExternalMuzzleFlash(
+    x: number,
+    y: number,
+    angle: number,
+    size: number,
+    color: string,
+  ): void {
+    this.spawnMuzzleFlash(x, y, angle, size, color);
+  }
+
+  public spawnExternalSmoke(x: number, y: number, size: number, color: string): void {
+    this.spawnSmokePuff(x, y, size, color);
+  }
+
+  public spawnExternalDust(x: number, y: number, count: number): void {
+    this.spawnDustBurst(x, y, count);
+  }
+
+  public triggerExternalHitStop(stopFrames: number, splitFrames: number, splitPx: number): void {
+    this.triggerHitStopAndSplit(stopFrames, splitFrames, splitPx);
+  }
+
   public loadScenario(
     id: ScenarioId,
     options?: { spawnForces?: boolean; forgeMapId?: ForgeMapId },
   ): void {
+    this.kargilMode = false;
+    this.kargilController = null;
+    this.kargilTime = 0;
+    this.kargilCaption = '';
+    this.kargilLaser.active = false;
+    this.kargilSkyNightAlpha = 0;
+    this.kargilDawnAlpha = 0;
+    this.kargilEndCardAlpha = 0;
+    this.worldWidth = WORLD_W;
+    this.weaponsHold = false;
     if (!options?.forgeMapId) {
       this.forgeState.active = false;
       this.forgeState.phase = 'IDLE';
@@ -1102,7 +1229,9 @@ export class BattleEngine {
   }
 
   public spawnUnit(faction: Faction, kind: UnitKind, x: number, customY?: number): Unit {
-    const clampedX = Math.max(70, Math.min(WORLD_W - 70, x));
+    const minX = this.kargilMode ? -2600 : 70;
+    const maxX = this.kargilMode ? this.worldWidth + 600 : WORLD_W - 70;
+    const clampedX = Math.max(minX, Math.min(maxX, x));
     const groundY = this.getGroundY(clampedX);
     const facing: 1 | -1 = faction === 'blue' ? 1 : -1;
 
@@ -1629,7 +1758,7 @@ export class BattleEngine {
 
   private createWeatherParticle(randomY: boolean): WeatherParticle {
     const w = this.scenario.weather;
-    const x = Math.random() * WORLD_W;
+    const x = Math.random() * this.worldWidth;
     const y = randomY ? 120 + Math.random() * 920 : 100;
     if (w === 'snow') {
       return {
@@ -1701,6 +1830,32 @@ export class BattleEngine {
 
     if (this.camera.hitStopFrames > 0) {
       this.camera.hitStopFrames -= 1;
+      if (this.kargilMode) {
+        // Keep timeline clock synced to wall time during 50ms impact freeze
+        this.kargilTime = Math.min(KARGIL_DURATION_SEC, this.kargilTime + clampedDt);
+        this.scenarioElapsed += clampedDt;
+      }
+      this.updateCameraShakeAndFlash(clampedDt);
+      return;
+    }
+
+    if (this.kargilMode && this.kargilController) {
+      this.kargilController.step(this as KargilEngineHost, clampedDt);
+      const simDt = clampedDt * this.camera.timeScale;
+      this.scenarioElapsed = this.kargilTime;
+      this.transitionFlash = 0;
+      this.intensityScore = Math.max(0, this.intensityScore - clampedDt * 6);
+      this.updateWeather(simDt);
+      this.updateBuildings(simDt);
+      this.updateCallouts(simDt);
+      this.updateUnits(simDt);
+      this.updateProjectiles(simDt);
+      this.updateParticles(simDt);
+      this.updateDynamicLights(simDt);
+      this.updateShockwaves(simDt);
+      this.updateCasings(simDt);
+      this.updateDroppedMags(simDt);
+      this.updateDecoyFlares(simDt);
       this.updateCameraShakeAndFlash(clampedDt);
       return;
     }
@@ -2556,13 +2711,13 @@ export class BattleEngine {
 
       if (this.scenario.weather === 'embers') {
         p.vx += Math.sin(this.scenarioElapsed * 4 + i) * 18 * dt;
-        if (p.y < 140 || p.x < -20 || p.x > WORLD_W + 20) {
+        if (p.y < 140 || p.x < -20 || p.x > this.worldWidth + 20) {
           this.weather[i] = this.createWeatherParticle(false);
         }
-      } else if (p.y > 1060 || p.x < -40 || p.x > WORLD_W + 40) {
+      } else if (p.y > 1060 || p.x < -40 || p.x > this.worldWidth + 40) {
         const fresh = this.createWeatherParticle(false);
         if (this.scenario.weather === 'dust' || this.scenario.weather === 'sea_spray') {
-          fresh.x = p.vx > 0 ? -20 : WORLD_W + 20;
+          fresh.x = p.vx > 0 ? -20 : this.worldWidth + 20;
           fresh.y = 220 + Math.random() * 760;
         }
         this.weather[i] = fresh;
@@ -2716,6 +2871,10 @@ export class BattleEngine {
       u.rotorPhase += dt * 42;
       u.crouchBlend += ((u.crouching ? 1 : 0) - u.crouchBlend) * Math.min(1, dt * 9);
       u.calloutCooldown -= dt;
+
+      if (this.kargilMode) {
+        continue;
+      }
 
       // Soldier reload animation: eject empty magazine + bolt-rack spark + click SFX
       if (u.kind === 'rifleman' || u.kind === 'paratrooper') {
@@ -2995,6 +3154,7 @@ export class BattleEngine {
   }
 
   private handleUnitFiring(u: Unit, target: Unit, muzzleY: number, dt: number): void {
+    if (this.weaponsHold) return;
     const pan = (u.x - this.camera.x) / (CANVAS_W * 0.5);
 
     if (u.burstRemaining > 0) {
@@ -3439,16 +3599,24 @@ export class BattleEngine {
         p.kind === 'aa_missile' ||
         p.kind === 'shell' ||
         p.kind === 'sam_interceptor' ||
-        p.kind === 'ballistic_nuke'
+        p.kind === 'ballistic_nuke' ||
+        p.kind === 'lgb_bomb'
       ) {
         p.smokeTimer -= dt;
         if (p.smokeTimer <= 0) {
-          p.smokeTimer = p.kind === 'ballistic_nuke' ? 0.014 : p.kind === 'shell' ? 0.025 : 0.018;
+          p.smokeTimer =
+            p.kind === 'ballistic_nuke'
+              ? 0.014
+              : p.kind === 'shell'
+                ? 0.025
+                : p.kind === 'lgb_bomb'
+                  ? 0.022
+                  : 0.018;
           this.spawnSmokePuff(
             p.x,
             p.y,
-            p.kind === 'ballistic_nuke' ? 26 : p.kind === 'mortar' ? 14 : 11,
-            p.kind === 'ballistic_nuke' || p.kind === 'aa_missile' ? '#f8fafc' : '#94a3b8'
+            p.kind === 'ballistic_nuke' ? 26 : p.kind === 'lgb_bomb' ? 12 : p.kind === 'mortar' ? 14 : 11,
+            p.kind === 'ballistic_nuke' || p.kind === 'aa_missile' || p.kind === 'lgb_bomb' ? '#f8fafc' : '#94a3b8'
           );
         }
       }
@@ -3480,8 +3648,8 @@ export class BattleEngine {
         if (interceptedMissile) continue;
       }
 
-      // Ballistic Nuke ignores intermediate infantry until reaching target ground!
-      if (!p.isNuclear) {
+      // Ballistic Nuke & Kargil Paveway LGB ignore intermediate units until exact detonation!
+      if (!p.isNuclear && !(p.kind === 'lgb_bomb' && this.kargilMode)) {
         let hit = false;
         for (const u of this.units) {
           if (!u.alive || u.faction === p.faction) continue;
@@ -3541,6 +3709,10 @@ export class BattleEngine {
           }
         }
         if (hit) continue;
+      }
+
+      if (p.kind === 'lgb_bomb' && this.kargilMode) {
+        continue;
       }
 
       const gy = this.getGroundY(p.x);
@@ -4375,6 +4547,15 @@ export class BattleEngine {
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.rotation += p.rotSpeed * dt;
+      if (p.isBouncy) {
+        const gy = this.getGroundY(p.x);
+        if (p.y >= gy) {
+          p.y = gy;
+          p.vy = -Math.abs(p.vy) * 0.42;
+          p.vx *= 0.68;
+          p.rotSpeed *= 0.55;
+        }
+      }
       if (
         p.kind === 'debris' &&
         p.life < 0.34 &&

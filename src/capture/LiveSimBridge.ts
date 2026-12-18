@@ -1,5 +1,6 @@
 import { SoundEngine } from '../audio/SoundEngine';
 import { BattleEngine, WORLD_W } from '../sim/BattleEngine';
+import { KARGIL_DURATION_SEC, KARGIL_SLOWMO_SCALE } from '../sim/KargilLevel';
 import { BattleRenderer } from '../sim/Renderer';
 import { SCENARIOS } from '../sim/scenarios';
 import { isForgeSceneId, parseForgeSceneId, type SceneId } from '../sim/sceneCatalog';
@@ -370,6 +371,11 @@ function initializeSlot(slot: LiveSimSlot): void {
         break;
       }
 
+      case 'SIM_KARGIL_1999': {
+        engine.startKargilLevel();
+        break;
+      }
+
       default:
         stepSeconds(slot, 1.8);
         break;
@@ -514,29 +520,47 @@ export function renderLiveSimScene(
   );
   const targetSimT = resolveTargetSimTime(sceneId, t, effectiveDuration);
 
-  // If scrubbed backward or looped back to start, deterministically reset & step forward
-  if (targetSimT + 0.008 < slot.simT) {
-    initializeSlot(slot);
-  }
-
-  const delta = targetSimT - slot.simT;
-  if (delta > 0.004) {
-    const steps = Math.min(600, Math.max(1, Math.round(delta / SIM_STEP_DT)));
-    withSlotRng(slot, () => {
-      for (let i = 0; i < steps; i++) {
-        slot.engine.update(SIM_STEP_DT);
-        slot.stepCount += 1;
-        if (slot.stepCount % 30 === 0) {
-          ensureFrontlineChaos(slot.engine, slot.sceneId);
+  if (sceneId === 'SIM_KARGIL_1999') {
+    const clampedKargilT = Math.max(0, Math.min(KARGIL_DURATION_SEC, targetSimT));
+    const targetSteps = Math.max(0, Math.round(clampedKargilT / SIM_STEP_DT));
+    if (targetSteps < slot.stepCount) {
+      initializeSlot(slot);
+    }
+    const stepsNeeded = targetSteps - slot.stepCount;
+    if (stepsNeeded > 0) {
+      withSlotRng(slot, () => {
+        for (let i = 0; i < stepsNeeded; i++) {
+          slot.engine.update(SIM_STEP_DT);
+          slot.stepCount += 1;
         }
-      }
-    });
-    slot.simT = targetSimT;
+      });
+    }
+    slot.simT = slot.stepCount * SIM_STEP_DT;
+  } else {
+    // If scrubbed backward or looped back to start, deterministically reset & step forward
+    if (targetSimT + 0.008 < slot.simT) {
+      initializeSlot(slot);
+    }
+
+    const delta = targetSimT - slot.simT;
+    if (delta > 0.004) {
+      const steps = Math.min(600, Math.max(1, Math.round(delta / SIM_STEP_DT)));
+      withSlotRng(slot, () => {
+        for (let i = 0; i < steps; i++) {
+          slot.engine.update(SIM_STEP_DT);
+          slot.stepCount += 1;
+          if (slot.stepCount % 30 === 0) {
+            ensureFrontlineChaos(slot.engine, slot.sceneId);
+          }
+        }
+      });
+      slot.simT = targetSimT;
+    }
   }
 
   const cw = ctx.canvas.width || 1080;
   const ch = ctx.canvas.height || 1920;
-  if (cw <= ch) {
+  if (cw <= ch || sceneId === 'SIM_KARGIL_1999') {
     withRenderFrameRng(slot, targetSimT, () => {
       slot.renderer.render(ctx, slot.engine);
     });
@@ -583,4 +607,43 @@ export function renderLiveSimScene(
   }
   ctx.drawImage(stage.canvas, 0, sy, 1080, sh, destX, 0, destW, ch);
   ctx.restore();
+}
+
+export interface KargilLiveTelemetry {
+  timeSec: number;
+  camX: number;
+  camY: number;
+  zoom: number;
+  timeScale: number;
+  activeUnits: number;
+  lgbReleased: boolean;
+  laserLocked: boolean;
+}
+
+export function getKargilLiveTelemetry(cacheTag = 'preview'): KargilLiveTelemetry | null {
+  let picked: LiveSimSlot | null = null;
+  for (const [, slot] of slotCache) {
+    if (slot.sceneId !== 'SIM_KARGIL_1999') continue;
+    if (slot.key.startsWith(`${cacheTag}|`)) {
+      picked = slot;
+      break;
+    }
+    if (!picked || slot.lastUsed > picked.lastUsed) {
+      picked = slot;
+    }
+  }
+  if (!picked) return null;
+  const e = picked.engine;
+  const inSlowMo = e.kargilTime >= 34.0 && e.kargilTime <= 38.8;
+  const lead = e.units.find((u) => u.kargilRole === 'mirage_lead');
+  return {
+    timeSec: e.kargilTime,
+    camX: e.camera.x,
+    camY: e.camera.y,
+    zoom: e.camera.zoom,
+    timeScale: inSlowMo ? KARGIL_SLOWMO_SCALE : 1,
+    activeUnits: e.units.filter((u) => u.alive).length,
+    lgbReleased: lead ? lead.carriedOrdnance === null : e.kargilTime >= 34.45,
+    laserLocked: e.kargilLaser.active,
+  };
 }

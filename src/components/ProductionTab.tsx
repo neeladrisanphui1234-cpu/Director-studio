@@ -120,10 +120,16 @@ import {
 } from '../capture/YouTubeQueuePackage';
 import { SoundEngine, resolveSceneSfxTier, type AudioPresetId } from '../audio/SoundEngine';
 import { Check, Copy, Download, FileJson, Grid, RotateCw, X } from 'lucide-react';
+import { KARGIL_DURATION_SEC, scheduleKargilAudioTrack } from '../sim/KargilLevel';
 import {
   BeatTimelineScrubber,
   type BeatTimelineScrubberHandle,
 } from './BeatTimelineScrubber';
+import {
+  KargilDebugToolbar,
+  type KargilDebugToolbarHandle,
+  type KargilPlaybackSpeed,
+} from './KargilDebugToolbar';
 import { MiniFlagSvg } from './MiniFlagSvg';
 
 interface ProductionTabProps {
@@ -138,6 +144,7 @@ interface ProductionTabProps {
   onDownloadAllClips?: () => void;
   vaultClipCount?: number;
   initialManifestText?: string | null;
+  initialSceneRequest?: { sceneId: SceneId; nonce: number } | null;
   scenarioId?: ScenarioId;
 }
 
@@ -448,10 +455,12 @@ export function ProductionTab({
   onDownloadAllClips,
   vaultClipCount = 0,
   initialManifestText,
+  initialSceneRequest,
   scenarioId,
 }: ProductionTabProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const timelineScrubberRef = useRef<BeatTimelineScrubberHandle>(null);
+  const kargilToolbarRef = useRef<KargilDebugToolbarHandle>(null);
 
   // Mobile-first 3-step studio navigation
   const [activeTab, setActiveTab] = useState<StudioTabId>('build');
@@ -515,6 +524,9 @@ export function ProductionTab({
   const [shots, setShots] = useState<ShotCue[]>([]);
   const [mode, setMode] = useState<'scene' | 'sequence'>('scene');
   const [playing, setPlaying] = useState(true);
+  const [playbackSpeed, setPlaybackSpeed] = useState<KargilPlaybackSpeed>(1);
+  const playbackSpeedRef = useRef<KargilPlaybackSpeed>(playbackSpeed);
+  playbackSpeedRef.current = playbackSpeed;
   const [topic, setTopic] = useState('');
   const [pastedScript, setPastedScript] = useState('');
   const [missingSceneIds, setMissingSceneIds] = useState<string[]>([]);
@@ -1031,13 +1043,26 @@ export function ProductionTab({
       }
       const sDef = getSceneById(sceneId);
       const dur = resolvePacedDuration(sDef.durationSec, pacingRef.current);
-      const cycleKey = `${sceneId}:${pacingRef.current}`;
+      const cycleKey =
+        sDef.id === 'SIM_KARGIL_1999'
+          ? `${sceneId}:${playbackSpeedRef.current}`
+          : `${sceneId}:${pacingRef.current}`;
       if (singleSfxCycleRef.current !== cycleKey) {
         singleSfxCycleRef.current = cycleKey;
         sound.stopAllSfx();
         sound.setMuted(false);
         sound.setNoVoSfxBoost(true);
         const remainingDur = Math.max(0.4, dur - t);
+        if (sDef.id === 'SIM_KARGIL_1999') {
+          scheduleKargilAudioTrack(
+            sound,
+            actx.currentTime + 0.01,
+            remainingDur,
+            t,
+            playbackSpeedRef.current,
+          );
+          return;
+        }
         const inferredSingleSfx = isNewspaperSceneId(sDef.id)
           ? 'breaking_news'
           : isChartSceneId(sDef.id)
@@ -1103,7 +1128,9 @@ export function ProductionTab({
       });
       syncSingleSceneSfx(t);
     }
-    timelineScrubberRef.current?.syncPlayhead(Math.min(total, t));
+    const playheadSec = Math.min(total, t);
+    timelineScrubberRef.current?.syncPlayhead(playheadSec);
+    kargilToolbarRef.current?.syncPlayhead(playheadSec);
   }, [burnInCaptions, mode, pacedShots, sceneId, syncPreviewVo, syncSingleSceneSfx, total]);
 
   useEffect(() => {
@@ -1128,7 +1155,11 @@ export function ProductionTab({
       if (!exportingRef.current && !auditRunningRef.current) {
         if (playingRef.current) {
           const prev = timeRef.current;
-          const next = (prev + dt) % Math.max(0.5, total);
+          const speedMult =
+            mode === 'scene' && sceneId === 'SIM_KARGIL_1999'
+              ? playbackSpeedRef.current
+              : 1;
+          const next = (prev + dt * speedMult) % Math.max(0.5, total);
           if (next < prev) {
             stopPreviewVo(false);
           }
@@ -1140,7 +1171,7 @@ export function ProductionTab({
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [open, total, drawFrame, stopPreviewVo]);
+  }, [open, mode, sceneId, total, drawFrame, stopPreviewVo]);
 
   const handleSelectTheater = (id: ProductionTheaterId) => {
     manifestTheaterLockedRef.current = false;
@@ -1899,6 +1930,38 @@ export function ProductionTab({
     loadTimelineFromText(initialManifestText);
   }, [initialManifestText, loadTimelineFromText]);
 
+  const appliedSceneReqNonceRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!open || !initialSceneRequest) return;
+    if (appliedSceneReqNonceRef.current === initialSceneRequest.nonce) return;
+    appliedSceneReqNonceRef.current = initialSceneRequest.nonce;
+    stopPreviewVo(true);
+    setMode('scene');
+    setSceneId(initialSceneRequest.sceneId);
+    setTheaterId('ladakh');
+    timeRef.current = 0;
+    singleSfxCycleRef.current = '';
+    setPlaying(true);
+  }, [open, initialSceneRequest, stopPreviewVo]);
+
+  const handleOpenKargilLevel = useCallback(() => {
+    stopPreviewVo(true);
+    setMode('scene');
+    setSceneId('SIM_KARGIL_1999');
+    setTheaterId('ladakh');
+    timeRef.current = 0;
+    singleSfxCycleRef.current = '';
+    setPlaying(true);
+    setStatus('Loaded Kargil 1999 Continuous Zombotron Level (45.5s)');
+  }, [stopPreviewVo]);
+
+  const handleChangeAspectRatio = useCallback((nextRatio: AspectRatioMode) => {
+    aspectRatioRef.current = nextRatio;
+    setAspectRatio(nextRatio);
+    voxStyleRef.current = { ...voxStyleRef.current, aspectRatio: nextRatio };
+    setVoxStyle((prev) => ({ ...prev, aspectRatio: nextRatio }));
+  }, []);
+
   const togglePlayPreview = () => {
     const next = !playing;
     if (next) {
@@ -2477,9 +2540,13 @@ export function ProductionTab({
         </div>
       </nav>
 
-      {/* Main Responsive Workspace: Persistent Large Live Preview (Sticky on Mobile, 460-480px Column on Desktop) */}
+      {/* Main Responsive Workspace: Persistent Large Live Preview (Sticky on Mobile, 460-580px Column on Desktop) */}
       <div className="min-h-0 flex-1 overflow-y-auto lg:flex lg:overflow-hidden">
-        <aside className="sticky top-0 z-20 shrink-0 border-b border-white/10 bg-[#080d18]/95 px-3 py-2 backdrop-blur-md lg:static lg:flex lg:w-[456px] xl:w-[480px] lg:flex-col lg:items-center lg:gap-3 lg:overflow-y-auto lg:border-b-0 lg:border-r lg:bg-[#070b14] lg:p-4">
+        <aside
+          className={`sticky top-0 z-20 shrink-0 border-b border-white/10 bg-[#080d18]/95 px-3 py-2 backdrop-blur-md lg:static lg:flex lg:flex-col lg:items-center lg:gap-3 lg:overflow-y-auto lg:border-b-0 lg:border-r lg:bg-[#070b14] lg:p-4 ${
+            aspectRatio === '16:9' ? 'lg:w-[540px] xl:w-[580px]' : 'lg:w-[456px] xl:w-[480px]'
+          }`}
+        >
           <div className={`flex w-full items-center gap-3 lg:flex-col lg:gap-2.5 ${aspectRatio === '16:9' ? 'flex-col' : 'flex-row'}`}>
             <div className="relative inline-flex shrink-0 items-center justify-center">
               <canvas
@@ -2488,7 +2555,7 @@ export function ProductionTab({
                 height={canvasDims.height}
                 className={
                   aspectRatio === '16:9'
-                    ? 'aspect-video w-full max-w-[310px] shrink-0 rounded-xl border border-white/15 bg-black shadow-2xl lg:max-w-[448px]'
+                    ? 'aspect-video w-full max-w-[360px] shrink-0 rounded-xl border border-white/15 bg-black shadow-2xl lg:max-w-[540px]'
                     : 'aspect-[9/16] h-[22vh] min-h-[144px] max-h-[192px] w-auto shrink-0 rounded-xl border border-white/15 bg-black shadow-2xl lg:h-auto lg:max-h-[min(590px,calc(100vh-250px))] lg:w-auto lg:max-w-full'
                 }
               />
@@ -2559,25 +2626,55 @@ export function ProductionTab({
                 </button>
               </div>
 
-              <BeatTimelineScrubber
-                ref={timelineScrubberRef}
-                shots={mode === 'sequence' && pacedShots.length ? pacedShots : singleSceneShotList}
-                pacing={pacing}
-                totalDuration={total}
-                stageTitle={stageTitle}
-                disabled={exporting}
-                canEditBeats={mode === 'sequence' && pacedShots.length > 0}
-                onScrubStart={() => {
-                  setPlaying(false);
-                  stopPreviewVo();
-                }}
-                onScrubTime={(nextTime) => {
-                  timeRef.current = Math.min(Math.max(0, total - 1 / 60), Math.max(0, nextTime));
-                  drawFrame();
-                }}
-                onResizeBeat={handleResizeTimelineBeat}
-                onFitBeatToVo={handleFitBeatToVo}
-              />
+              {mode === 'scene' && sceneId === 'SIM_KARGIL_1999' ? (
+                <KargilDebugToolbar
+                  ref={kargilToolbarRef}
+                  playing={playing}
+                  speed={playbackSpeed}
+                  aspectRatio={aspectRatio}
+                  disabled={exporting}
+                  exporting={exporting}
+                  onTogglePlay={togglePlayPreview}
+                  onChangeSpeed={(nextSpeed) => {
+                    playbackSpeedRef.current = nextSpeed;
+                    setPlaybackSpeed(nextSpeed);
+                    singleSfxCycleRef.current = '';
+                  }}
+                  onChangeAspectRatio={handleChangeAspectRatio}
+                  onScrubStart={() => {
+                    setPlaying(false);
+                    stopPreviewVo();
+                  }}
+                  onSeek={(nextTime) => {
+                    const clamped = Math.min(Math.max(0, KARGIL_DURATION_SEC), Math.max(0, nextTime));
+                    timeRef.current = clamped;
+                    singleSfxCycleRef.current = '';
+                    previewSoundRef.current?.stopAllSfx();
+                    drawFrame();
+                  }}
+                  onExportMp4={() => void exportMp4()}
+                />
+              ) : (
+                <BeatTimelineScrubber
+                  ref={timelineScrubberRef}
+                  shots={mode === 'sequence' && pacedShots.length ? pacedShots : singleSceneShotList}
+                  pacing={pacing}
+                  totalDuration={total}
+                  stageTitle={stageTitle}
+                  disabled={exporting}
+                  canEditBeats={mode === 'sequence' && pacedShots.length > 0}
+                  onScrubStart={() => {
+                    setPlaying(false);
+                    stopPreviewVo();
+                  }}
+                  onScrubTime={(nextTime) => {
+                    timeRef.current = Math.min(Math.max(0, total - 1 / 60), Math.max(0, nextTime));
+                    drawFrame();
+                  }}
+                  onResizeBeat={handleResizeTimelineBeat}
+                  onFitBeatToVo={handleFitBeatToVo}
+                />
+              )}
 
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
@@ -2662,6 +2759,32 @@ export function ProductionTab({
             {/* STEP 1: PASTE JSON / PICK SCENES */}
             {activeTab === 'build' && (
               <div className="space-y-4">
+                {/* Featured Continuous Zombotron Level Quick-Launch */}
+                <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/35 bg-amber-950/20 px-3.5 py-2.5">
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-semibold text-amber-200">
+                      Kargil 1999 · Continuous Zombotron Level (45.5s)
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Single unbroken 9200px mountain corridor · Catmull-Rom camera · Paveway II parented release
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={exporting}
+                    onClick={handleOpenKargilLevel}
+                    className={`min-h-[36px] shrink-0 whitespace-nowrap rounded-lg px-3.5 text-xs font-semibold transition ${
+                      mode === 'scene' && sceneId === 'SIM_KARGIL_1999'
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'border border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/35'
+                    } disabled:opacity-40`}
+                  >
+                    {mode === 'scene' && sceneId === 'SIM_KARGIL_1999'
+                      ? 'Active on Stage'
+                      : 'Launch Kargil 1999 (45.5s)'}
+                  </button>
+                </section>
+
                 {/* Screenplay / JSON Manifest Paste */}
                 <section className="space-y-2.5 rounded-xl border border-sky-500/30 bg-sky-950/15 p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
