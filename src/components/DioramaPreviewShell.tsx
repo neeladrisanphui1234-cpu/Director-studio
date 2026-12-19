@@ -12,6 +12,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
   Anchor,
+  BookmarkPlus,
   Box,
   Camera,
   Check,
@@ -30,15 +31,19 @@ import {
   Pause,
   Plane,
   Play,
+  Plus,
   RotateCcw,
   RotateCw,
   Shield,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Users,
   Video,
   X,
 } from 'lucide-react';
+import { recordDeterministicClip } from '../capture/ClipRecorder';
+import type { ShotCue } from '../capture/ProductionRenderer';
 import {
   ActionCameraMode,
   ActionSceneController,
@@ -81,9 +86,25 @@ import {
   ORBITAL_EARTH_ATMOSPHERE,
 } from '../sim/dioramaSpaceAssets';
 import {
+  clampDioramaDuration,
+  clampDioramaFov,
+  clampDioramaSpeed,
+  defaultMoodForTerrain,
+  LIGHTING_MOOD_LIST,
+  normalizeDioramaCameraMode,
+  resolveLightingMood,
+  type LightingMoodId,
+} from '../sim/dioramaLightingPresets';
+import {
+  buildSampleOverlaySpec,
+  renderTacticalOverlay,
+  type TacticalOverlaySpec,
+} from '../sim/dioramaTacticalOverlay';
+import {
   WORLD_TERRAIN_ATMOSPHERE,
   WorldAtmospherePreset,
 } from '../sim/dioramaWorldAssets';
+import type { CapturedClip, ScenarioId } from '../sim/types';
 
 export type PreviewShellTab = 'action' | 'sea' | 'air' | 'ground' | 'space' | 'world';
 export type CameraSnapPreset = '3/4' | 'front' | 'side' | 'top' | 'low' | 'reset';
@@ -93,6 +114,8 @@ export interface DioramaPreviewShellProps {
   initialPreset?: ActionPresetId;
   initialCamo?: CamoPresetId;
   onClose?: () => void;
+  onAddBeatToProduction?: (beat: ShotCue) => void;
+  onSaveClipToVault?: (clip: CapturedClip) => void;
 }
 
 export interface DioramaPreviewShellHandle {
@@ -119,13 +142,13 @@ const SHELL_TABS: ReadonlyArray<{
   { id: 'world', label: 'World', Icon: Globe },
 ];
 
-const ACTION_CAMERA_MODES: ReadonlyArray<{ id: ActionCameraMode; label: string }> = [
+const ACTION_CAMERA_MODES: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'auto', label: 'Auto' },
-  { id: 'orbit', label: 'Orbit' },
   { id: 'chase', label: 'Chase' },
+  { id: 'dome', label: 'Dome' },
+  { id: 'low_angle', label: 'Low Angle' },
   { id: 'flyby', label: 'Flyby' },
   { id: 'topdown', label: 'Topdown' },
-  { id: 'low_angle', label: 'Low Angle' },
   { id: 'manual', label: 'Manual' },
 ];
 
@@ -355,10 +378,13 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       initialPreset,
       initialCamo = 'naval_slate',
       onClose,
+      onAddBeatToProduction,
+      onSaveClipToVault,
     },
     ref,
   ) => {
     const skyCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const mountRef = useRef<HTMLDivElement | null>(null);
 
     // Dynamic reads from dioramaRegistry.ts (zero hardcoded lists)
@@ -388,6 +414,10 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
     const [webglError, setWebglError] = useState<string | null>(null);
     const [contactFrames, setContactFrames] = useState<ContactSheetFrame[] | null>(null);
     const [copiedEvents, setCopiedEvents] = useState<boolean>(false);
+    const [copiedBeatJson, setCopiedBeatJson] = useState<boolean>(false);
+    const [addedToBeats, setAddedToBeats] = useState<boolean>(false);
+    const [savingClip, setSavingClip] = useState<boolean>(false);
+    const [saveClipPct, setSaveClipPct] = useState<number>(0);
 
     // Action Tab state
     const [presetId, setPresetId] = useState<ActionPresetId>(firstPreset.id);
@@ -402,13 +432,25 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
     const [actionFireMode, setActionFireMode] = useState<boolean>(
       firstPreset.defaults.world.fireMode,
     );
+    const [actionMood, setActionMood] = useState<LightingMoodId>(() =>
+      defaultMoodForTerrain(firstPreset.defaults.world.terrain),
+    );
+    const [actionSpeed, setActionSpeed] = useState<number>(1.0);
+    const [hudOverlayEnabled, setHudOverlayEnabled] = useState<boolean>(false);
+    const [hudHookHeadline, setHudHookHeadline] = useState<string>('');
     // Free Cam is ON by default across all tabs (unrestricted 360° orbit, pan, zoom 0.6x..12x, never snaps back)
     const [freeCam, setFreeCam] = useState<boolean>(true);
-    const [fovDeg, setFovDeg] = useState<number>(firstPreset.defaults.camera?.fov ?? 42);
-    const [actionCamMode, setActionCamMode] = useState<ActionCameraMode>(
-      firstPreset.defaults.camera?.mode ?? 'auto',
+    const [fovDeg, setFovDeg] = useState<number>(
+      clampDioramaFov(firstPreset.defaults.camera?.fov ?? 42),
     );
-    const [duration, setDuration] = useState<number>(firstPreset.defaults.duration);
+    const [actionCamMode, setActionCamMode] = useState<string>(
+      firstPreset.defaults.camera?.mode === 'orbit'
+        ? 'dome'
+        : (firstPreset.defaults.camera?.mode ?? 'auto'),
+    );
+    const [duration, setDuration] = useState<number>(
+      clampDioramaDuration(firstPreset.defaults.duration),
+    );
     const [events, setEvents] = useState<ActionTimelineEvent[]>([]);
 
     // Unit Tabs (Sea / Air / Ground / Space) state
@@ -461,6 +503,11 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       actionTerrain,
       actionBackdrop,
       actionFireMode,
+      actionMood,
+      actionSpeed,
+      hudOverlayEnabled,
+      hudHookHeadline,
+      duration,
       freeCam,
       fovDeg,
       actionCamMode,
@@ -487,6 +534,11 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       actionTerrain,
       actionBackdrop,
       actionFireMode,
+      actionMood,
+      actionSpeed,
+      hudOverlayEnabled,
+      hudHookHeadline,
+      duration,
       freeCam,
       fovDeg,
       actionCamMode,
@@ -512,6 +564,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       seekTo: (t: number) => void;
       renderFrameAt: (t: number, forceActionCam?: boolean) => void;
       captureContactSheet: () => ContactSheetFrame[];
+      recordActionClip: (onProgress?: (pct: number) => void) => Promise<CapturedClip | null>;
       handleResize: () => void;
     } | null>(null);
 
@@ -533,9 +586,16 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       setActionTerrain(entry.defaults.world.terrain);
       setActionBackdrop(entry.defaults.world.backdrop);
       setActionFireMode(entry.defaults.world.fireMode);
-      setActionCamMode(entry.defaults.camera?.mode ?? 'auto');
+      setActionMood(defaultMoodForTerrain(entry.defaults.world.terrain));
+      setActionSpeed(1.0);
+      setDuration(clampDioramaDuration(entry.defaults.duration));
+      setActionCamMode(
+        entry.defaults.camera?.mode === 'orbit'
+          ? 'dome'
+          : (entry.defaults.camera?.mode ?? 'auto'),
+      );
       if (typeof entry.defaults.camera?.fov === 'number') {
-        setFovDeg(entry.defaults.camera.fov);
+        setFovDeg(clampDioramaFov(entry.defaults.camera.fov));
       }
       setTimeSec(0);
       setContactFrames(null);
@@ -565,7 +625,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       if (activeTab === 'action') {
         runtimeRef.current?.rebuildCurrentTab(false, false);
       }
-    }, [camoA, camoB, actionTerrain, actionBackdrop, actionFireMode]);
+    }, [camoA, camoB, actionTerrain, actionBackdrop, actionFireMode, duration]);
 
     useEffect(() => {
       if (
@@ -787,27 +847,36 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       const actionLookTarget = new THREE.Vector3();
       let localTime = 0;
 
-      const applyAtmosphere = (atm: WorldAtmospherePreset, focusDist: number) => {
-        skyUniforms.uTopColor.value.setHex(atm.skyTopHex);
-        skyUniforms.uMidColor.value.setHex(atm.skyMidHex);
-        skyUniforms.uHorizonColor.value.setHex(atm.skyHorizonHex);
-        skyUniforms.uGlowColor.value.setHex(atm.horizonGlowHex ?? atm.skyHorizonHex);
+      const applyAtmosphere = (
+        atm: WorldAtmospherePreset,
+        focusDist: number,
+        moodId?: string,
+      ) => {
+        const mood = resolveLightingMood(moodId, atm);
+        skyUniforms.uTopColor.value.setHex(mood.skyTopHex);
+        skyUniforms.uMidColor.value.setHex(mood.skyMidHex);
+        skyUniforms.uHorizonColor.value.setHex(mood.skyHorizonHex);
+        skyUniforms.uGlowColor.value.setHex(mood.horizonGlowHex ?? mood.skyHorizonHex);
+        renderer.toneMappingExposure = mood.exposure;
         if (stateRef.current.activeTab === 'air') {
           scene.background = null;
           scene.fog = null;
           renderer.setClearColor(0x000000, 0);
         } else {
-          renderer.setClearColor(atm.fogHex, 1);
-          scene.background = new THREE.Color(atm.fogHex);
+          renderer.setClearColor(mood.fogHex, 1);
+          scene.background = new THREE.Color(mood.fogHex);
           scene.fog = new THREE.FogExp2(
-            atm.fogHex,
-            Math.min(atm.fogDensity, 0.62 / Math.max(30, focusDist)),
+            mood.fogHex,
+            Math.min(mood.fogDensity, 0.62 / Math.max(30, focusDist)),
           );
         }
-        hemi.color.setHex(atm.hemiSkyHex);
-        hemi.groundColor.setHex(atm.hemiGroundHex);
-        key.color.setHex(atm.keyHex);
-        key.intensity = atm.keyIntensity;
+        hemi.color.setHex(mood.hemiSkyHex);
+        hemi.groundColor.setHex(mood.hemiGroundHex);
+        hemi.intensity = mood.hemiIntensity;
+        key.color.setHex(mood.keyHex);
+        key.intensity = mood.keyIntensity;
+        rim.color.setHex(mood.rimHex);
+        rim.intensity = mood.rimIntensity;
       };
 
       const disposeCurrentTabResources = () => {
@@ -1043,7 +1112,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
               clamped,
               camera.aspect,
               {
-                mode: s.actionCamMode,
+                mode: normalizeDioramaCameraMode(s.actionCamMode),
                 fov: s.fovDeg,
               },
               actionLookTarget,
@@ -1057,9 +1126,36 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
           }
 
           const camDist = camera.position.distanceTo(focusSphere.center);
-          applyAtmosphere(actionController.getAtmosphere(), camDist);
+          applyAtmosphere(actionController.getAtmosphere(), camDist, s.actionMood);
           renderer.render(scene, camera);
+
+          const ovCanvas = overlayCanvasRef.current;
+          if (ovCanvas) {
+            const ow = Math.max(200, ovCanvas.clientWidth || mount.clientWidth || 360);
+            const oh = Math.max(200, ovCanvas.clientHeight || mount.clientHeight || 640);
+            if (ovCanvas.width !== ow || ovCanvas.height !== oh) {
+              ovCanvas.width = ow;
+              ovCanvas.height = oh;
+            }
+            const octx = ovCanvas.getContext('2d');
+            if (octx) {
+              octx.clearRect(0, 0, ow, oh);
+              if (s.hudOverlayEnabled) {
+                const baseSpec: TacticalOverlaySpec = buildSampleOverlaySpec(s.presetId);
+                const liveSpec: TacticalOverlaySpec = s.hudHookHeadline.trim()
+                  ? { ...baseSpec, hookHeadline: s.hudHookHeadline.trim() }
+                  : baseSpec;
+                renderTacticalOverlay(octx, ow, oh, camera, clamped, liveSpec);
+              }
+            }
+          }
           return;
+        }
+
+        const ovCanvasOther = overlayCanvasRef.current;
+        if (ovCanvasOther) {
+          const octx = ovCanvasOther.getContext('2d');
+          octx?.clearRect(0, 0, ovCanvasOther.width, ovCanvasOther.height);
         }
 
         if (
@@ -1175,13 +1271,14 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
 
           actionController = createDioramaActionScene({
             actionPreset: s.presetId,
+            duration: clampDioramaDuration(s.duration),
             world: {
               terrain: s.actionTerrain,
               backdrop: s.actionBackdrop,
               fireMode: s.actionFireMode,
             },
             camera: {
-              mode: s.actionCamMode,
+              mode: normalizeDioramaCameraMode(s.actionCamMode),
               fov: s.fovDeg,
             },
             camoA: s.camoA,
@@ -1192,7 +1289,6 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
           tabRoot.add(actionController.sceneRoot);
 
           const nextDur = actionController.getDuration();
-          setDuration(nextDur);
           setEvents(actionController.getEvents());
           localTime = Math.min(localTime, nextDur);
 
@@ -1205,7 +1301,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
               localTime,
               camera.aspect,
               {
-                mode: s.actionCamMode,
+                mode: normalizeDioramaCameraMode(s.actionCamMode),
                 fov: s.fovDeg,
               },
               actionLookTarget,
@@ -1513,6 +1609,89 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
         renderFrameAt(localTime);
       };
 
+      const recordActionClip = async (
+        onProgress?: (pct: number) => void,
+      ): Promise<CapturedClip | null> => {
+        const s = stateRef.current;
+        if (s.activeTab !== 'action' || !actionController) return null;
+        const entry = ACTION_REGISTRY[s.presetId];
+        const savedT = localTime;
+        const clipDur = clampDioramaDuration(s.duration || actionController.getDuration());
+        const fps = 30;
+        const totalFrames = Math.max(15, Math.round(clipDur * fps));
+        const speed = clampDioramaSpeed(s.actionSpeed);
+
+        const capCanvas = document.createElement('canvas');
+        capCanvas.width = Math.max(360, canvas.width || 540);
+        capCanvas.height = Math.max(360, canvas.height || 960);
+        const capCtx = capCanvas.getContext('2d');
+        if (!capCtx) return null;
+
+        const scenarioByTerrain: Record<RegisteredTerrainId, ScenarioId> = {
+          ocean: 'hormuz',
+          desert_dunes: 'ladakh',
+          snow_ridges: 'antarctica',
+          runway_tarmac: 'taiwan',
+          muddy_plains: 'city_skyline',
+          orbital_earth: 'taiwan',
+        };
+        const scenarioId = scenarioByTerrain[s.actionTerrain] ?? 'hormuz';
+        let frameCursor = 0;
+
+        const { promise } = recordDeterministicClip({
+          canvas: capCanvas,
+          scenarioId,
+          scenarioName: entry ? entry.title : s.presetId,
+          cameraMode: 'MISSILE_TRACK',
+          opticsMode: 'TAC_COLOR',
+          shotTag: s.presetId,
+          actionPreset: s.presetId,
+          autoCaptured: false,
+          fps,
+          totalFrames,
+          onProgress: (p) => onProgress?.(p),
+          stepAndRenderFrame: (fixedDt) => {
+            const rawT = Math.min(clipDur, frameCursor * fixedDt);
+            const evalT = Math.min(actionController!.getDuration(), rawT * speed);
+            frameCursor += 1;
+            renderFrameAt(evalT, true);
+            capCtx.clearRect(0, 0, capCanvas.width, capCanvas.height);
+            capCtx.drawImage(canvas, 0, 0, capCanvas.width, capCanvas.height);
+            if (s.hudOverlayEnabled) {
+              const baseSpec: TacticalOverlaySpec = buildSampleOverlaySpec(s.presetId);
+              const liveSpec: TacticalOverlaySpec = s.hudHookHeadline.trim()
+                ? { ...baseSpec, hookHeadline: s.hudHookHeadline.trim() }
+                : baseSpec;
+              renderTacticalOverlay(
+                capCtx,
+                capCanvas.width,
+                capCanvas.height,
+                camera,
+                evalT,
+                liveSpec,
+              );
+            }
+            return {
+              camX: camera.position.x,
+              camY: camera.position.y,
+              zoom: 1,
+              blueAlive: 1,
+              redAlive: 1,
+              projectiles: 0,
+              explosions: 0,
+              sequencePhase: 'IDLE',
+              heroCutscene: 'IDLE',
+            };
+          },
+        });
+
+        try {
+          return await promise;
+        } finally {
+          renderFrameAt(savedT);
+        }
+      };
+
       runtimeRef.current = {
         rebuildCurrentTab,
         updateUnitOverlays,
@@ -1522,6 +1701,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
         seekTo,
         renderFrameAt,
         captureContactSheet,
+        recordActionClip,
         handleResize,
       };
 
@@ -1582,7 +1762,8 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
         if (s.playing || (s.activeTab !== 'action' && s.activeTab !== 'world' && s.turntablePlaying)) {
           if (s.activeTab === 'action' && actionController && s.playing) {
             const dur = actionController.getDuration();
-            localTime = (localTime + dt) % dur;
+            const spd = clampDioramaSpeed(s.actionSpeed);
+            localTime = (localTime + dt * spd) % dur;
             if (now - lastHudSyncPerf > 45) {
               lastHudSyncPerf = now;
               setTimeSec(localTime);
@@ -1701,6 +1882,122 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       }
     }, [events]);
 
+    const buildCurrentBeatCue = useCallback((): ShotCue => {
+      const entry = ACTION_REGISTRY[presetId] ?? firstPreset;
+      const mappedCamMode: ActionCameraMode = normalizeDioramaCameraMode(actionCamMode);
+      return {
+        sceneId: 'CIWS_SPIN_UP',
+        actionPreset: entry.id,
+        durationSec: clampDioramaDuration(duration),
+        explicitDuration: true,
+        mood: actionMood,
+        speed: clampDioramaSpeed(actionSpeed),
+        world: {
+          terrain: actionTerrain,
+          backdrop: actionBackdrop,
+          fireMode: actionFireMode,
+        },
+        camoA,
+        camoB,
+        flagA: DEFAULT_IFF_FLAG_A,
+        flagB: DEFAULT_IFF_FLAG_B,
+        camera: {
+          mode: mappedCamMode,
+          fov: clampDioramaFov(fovDeg),
+        },
+        ...(hudOverlayEnabled
+          ? {
+              overlaySpec: (() => {
+                const base = buildSampleOverlaySpec(entry.id);
+                return hudHookHeadline.trim()
+                  ? { ...base, hookHeadline: hudHookHeadline.trim() }
+                  : base;
+              })(),
+            }
+          : {}),
+        voText: entry.title,
+      };
+    }, [
+      presetId,
+      firstPreset,
+      duration,
+      actionMood,
+      actionSpeed,
+      actionTerrain,
+      actionBackdrop,
+      actionFireMode,
+      camoA,
+      camoB,
+      actionCamMode,
+      fovDeg,
+      hudOverlayEnabled,
+      hudHookHeadline,
+    ]);
+
+    const handleCopyBeatJson = useCallback(async () => {
+      const beat = buildCurrentBeatCue();
+      const json = JSON.stringify(
+        {
+          actionPreset: beat.actionPreset,
+          durationSec: beat.durationSec,
+          mood: beat.mood,
+          speed: beat.speed,
+          world: beat.world,
+          camoA: beat.camoA,
+          camoB: beat.camoB,
+          camera: {
+            mode: actionCamMode,
+            fov: beat.camera?.fov,
+          },
+          ...(beat.overlaySpec ? { overlaySpec: beat.overlaySpec } : {}),
+        },
+        null,
+        2,
+      );
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(json);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = json;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        }
+        setCopiedBeatJson(true);
+        window.setTimeout(() => setCopiedBeatJson(false), 1800);
+      } catch {
+        setCopiedBeatJson(false);
+      }
+    }, [buildCurrentBeatCue, actionCamMode]);
+
+    const handleAddToProductionBeats = useCallback(() => {
+      if (!onAddBeatToProduction) return;
+      onAddBeatToProduction(buildCurrentBeatCue());
+      setAddedToBeats(true);
+      window.setTimeout(() => setAddedToBeats(false), 1800);
+    }, [onAddBeatToProduction, buildCurrentBeatCue]);
+
+    const handleSaveClipToVault = useCallback(async () => {
+      if (!onSaveClipToVault || savingClip) return;
+      setSavingClip(true);
+      setSaveClipPct(0);
+      try {
+        const clip = await runtimeRef.current?.recordActionClip((pct) =>
+          setSaveClipPct(Math.round(pct * 100)),
+        );
+        if (clip) {
+          onSaveClipToVault(clip);
+        }
+      } finally {
+        setSavingClip(false);
+        setSaveClipPct(0);
+      }
+    }, [onSaveClipToVault, savingClip]);
+
     const activePresetMeta = ACTION_REGISTRY[presetId] ?? firstPreset;
     const isUnitDomainTab =
       activeTab === 'sea' ||
@@ -1794,6 +2091,11 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
             )}
 
             <div ref={mountRef} className="relative z-10 h-full w-full" />
+
+            <canvas
+              ref={overlayCanvasRef}
+              className="pointer-events-none absolute inset-0 z-[15] h-full w-full"
+            />
 
             {webglError && (
               <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#0b1724] p-6 text-center">
@@ -2126,6 +2428,22 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
                         </select>
                       </label>
 
+                      <label className="flex items-center gap-1 border border-violet-500/40 bg-[#08121c] px-2 py-1 text-[11px]">
+                        <Sparkles className="h-3 w-3 text-violet-300" />
+                        <select
+                          value={actionMood}
+                          onChange={(e) => setActionMood(e.target.value as LightingMoodId)}
+                          aria-label="Lighting mood"
+                          className="bg-transparent font-medium text-violet-200 outline-none"
+                        >
+                          {LIGHTING_MOOD_LIST.map((m) => (
+                            <option key={m.id} value={m.id} className="bg-[#0b1724] text-slate-100">
+                              {m.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
                       <select
                         value={actionTerrain}
                         onChange={(e) => setActionTerrain(e.target.value as RegisteredTerrainId)}
@@ -2152,19 +2470,42 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
                         ))}
                       </select>
 
-                      {BACKDROP_REGISTRY[actionBackdrop]?.supportsFireMode && (
-                        <button
-                          type="button"
-                          onClick={() => setActionFireMode((v) => !v)}
-                          className={`flex items-center gap-1 border px-2 py-1 text-[11px] font-medium ${
-                            actionFireMode
-                              ? 'border-orange-400/80 bg-orange-950/70 text-orange-200'
-                              : 'border-slate-700/80 bg-[#10202e] text-slate-300'
-                          }`}
-                        >
-                          <Flame className="h-3 w-3" />
-                          <span>{actionFireMode ? 'Fire ON' : 'Fire At Hit'}</span>
-                        </button>
+                      <button
+                        type="button"
+                        onClick={() => setActionFireMode((v) => !v)}
+                        className={`flex items-center gap-1 border px-2 py-1 text-[11px] font-medium ${
+                          actionFireMode
+                            ? 'border-orange-400/80 bg-orange-950/70 text-orange-200'
+                            : 'border-slate-700/80 bg-[#10202e] text-slate-300'
+                        }`}
+                      >
+                        <Flame className="h-3 w-3" />
+                        <span>{actionFireMode ? 'Fire ON' : 'Fire OFF'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setHudOverlayEnabled((v) => !v)}
+                        className={`flex items-center gap-1 border px-2 py-1 text-[11px] font-semibold ${
+                          hudOverlayEnabled
+                            ? 'border-cyan-400/85 bg-cyan-950/80 text-cyan-100'
+                            : 'border-slate-700/80 bg-[#10202e] text-slate-300 hover:border-cyan-500/60'
+                        }`}
+                        title="Toggle 2D Tactical Storytelling Overlay preview (callouts, range line, radar inset, hook banner)"
+                      >
+                        <Crosshair className="h-3 w-3" />
+                        <span>HUD Overlay</span>
+                      </button>
+
+                      {hudOverlayEnabled && (
+                        <input
+                          type="text"
+                          value={hudHookHeadline}
+                          onChange={(e) => setHudHookHeadline(e.target.value)}
+                          placeholder={buildSampleOverlaySpec(presetId).hookHeadline ?? 'HOOK HEADLINE'}
+                          aria-label="HUD hook headline"
+                          className="w-40 border border-cyan-500/40 bg-[#08121c] px-2 py-1 font-mono text-[10px] text-amber-200 placeholder:text-slate-500 outline-none focus:border-amber-400"
+                        />
                       )}
                     </div>
 
@@ -2174,7 +2515,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
                         <select
                           value={actionCamMode}
                           onChange={(e) => {
-                            setActionCamMode(e.target.value as ActionCameraMode);
+                            setActionCamMode(e.target.value);
                             setFreeCam(false);
                           }}
                           aria-label="Action camera mode"
@@ -2200,19 +2541,100 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
                         <Smartphone className="h-3.5 w-3.5" />
                         <span>{portraitMode ? '9:16 Frame' : 'Auto Frame'}</span>
                       </button>
+                    </div>
+                  </div>
+
+                  {/* Sliders (Duration, Speed) & Export / Pipeline Buttons */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-700/40 pt-1.5">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                        <span className="font-mono text-[10px] text-slate-400">DUR</span>
+                        <input
+                          type="range"
+                          min={2.5}
+                          max={8.0}
+                          step={0.1}
+                          value={duration}
+                          onChange={(e) => setDuration(clampDioramaDuration(parseFloat(e.target.value)))}
+                          aria-label="Action duration seconds"
+                          className="h-1.5 w-20 cursor-pointer accent-amber-400"
+                        />
+                        <span className="w-8 font-mono text-[10px] tabular-nums text-amber-200">
+                          {duration.toFixed(1)}s
+                        </span>
+                      </label>
+
+                      <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                        <span className="font-mono text-[10px] text-slate-400">SPD</span>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={1.5}
+                          step={0.05}
+                          value={actionSpeed}
+                          onChange={(e) => setActionSpeed(clampDioramaSpeed(parseFloat(e.target.value)))}
+                          aria-label="Action playback speed"
+                          className="h-1.5 w-20 cursor-pointer accent-emerald-400"
+                        />
+                        <span className="w-9 font-mono text-[10px] tabular-nums text-emerald-200">
+                          {actionSpeed.toFixed(2)}x
+                        </span>
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyBeatJson()}
+                        className={`flex items-center gap-1 border px-2 py-1 text-[11px] font-semibold ${
+                          copiedBeatJson
+                            ? 'border-emerald-400/80 bg-emerald-950/70 text-emerald-200'
+                            : 'border-slate-600/80 bg-[#102030] text-slate-200 hover:border-cyan-400/70'
+                        }`}
+                      >
+                        {copiedBeatJson ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                        <span>{copiedBeatJson ? 'Beat Copied!' : 'Copy Beat JSON'}</span>
+                      </button>
+
+                      {onAddBeatToProduction && (
+                        <button
+                          type="button"
+                          onClick={handleAddToProductionBeats}
+                          className={`flex items-center gap-1 border px-2 py-1 text-[11px] font-semibold ${
+                            addedToBeats
+                              ? 'border-emerald-400/80 bg-emerald-950/70 text-emerald-200'
+                              : 'border-amber-400/70 bg-amber-500/20 text-amber-100 hover:bg-amber-500/35'
+                          }`}
+                        >
+                          {addedToBeats ? <Check className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+                          <span>{addedToBeats ? 'Added!' : 'Add to Production Beats'}</span>
+                        </button>
+                      )}
+
+                      {onSaveClipToVault && (
+                        <button
+                          type="button"
+                          disabled={savingClip}
+                          onClick={() => void handleSaveClipToVault()}
+                          className="flex items-center gap-1 border border-sky-400/70 bg-sky-950/60 px-2 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-900/70 disabled:opacity-50"
+                        >
+                          <BookmarkPlus className="h-3.5 w-3.5" />
+                          <span>{savingClip ? `Saving ${saveClipPct}%` : 'Save Clip to Vault'}</span>
+                        </button>
+                      )}
 
                       <button
                         type="button"
                         onClick={() => void handleCopyEventsJson()}
-                        className={`flex items-center gap-1 border px-2 py-1 text-[11px] font-semibold ${
+                        className={`flex items-center gap-1 border px-2 py-1 text-[11px] font-medium ${
                           copiedEvents
                             ? 'border-emerald-400/80 bg-emerald-950/70 text-emerald-200'
-                            : 'border-slate-600/80 bg-[#102030] text-slate-200 hover:border-amber-400/70'
+                            : 'border-slate-700/80 bg-[#0b1724] text-slate-300 hover:border-amber-400/70'
                         }`}
                         title="Copy deterministic { t, type, label }[] foley timeline JSON"
                       >
-                        {copiedEvents ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                        <span>{copiedEvents ? 'Copied!' : 'Copy Events JSON'}</span>
+                        {copiedEvents ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                        <span>{copiedEvents ? 'Events Copied' : 'Events JSON'}</span>
                       </button>
                     </div>
                   </div>
@@ -2452,11 +2874,11 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
                   <span className="font-mono text-[10px] text-slate-400">FOV</span>
                   <input
                     type="range"
-                    min={25}
-                    max={75}
+                    min={28}
+                    max={65}
                     step={1}
                     value={fovDeg}
-                    onChange={(e) => setFovDeg(parseInt(e.target.value, 10))}
+                    onChange={(e) => setFovDeg(clampDioramaFov(parseInt(e.target.value, 10)))}
                     aria-label="Camera field of view"
                     className="h-1.5 w-24 cursor-pointer accent-cyan-400"
                   />

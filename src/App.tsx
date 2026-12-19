@@ -40,6 +40,8 @@ import {
 } from './capture/ClipRecorder';
 import { ClipVaultDrawer } from './components/ClipVaultDrawer';
 import { DioramaPreviewShell, type PreviewShellTab } from './components/DioramaPreviewShell';
+import type { ShotCue } from './capture/ProductionRenderer';
+import type { ActionPresetId } from './sim/dioramaRegistry';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OceanInterceptStage } from './components/OceanInterceptStage';
 import { ProductionTab } from './components/ProductionTab';
@@ -228,6 +230,13 @@ export default function App() {
     if (params.get('worldAssets') === '1') return 'world';
     return null;
   });
+  const [dioramaInitialPreset, setDioramaInitialPreset] = useState<ActionPresetId | undefined>(
+    undefined,
+  );
+  const [pendingProductionBeat, setPendingProductionBeat] = useState<{
+    beat: ShotCue;
+    nonce: number;
+  } | null>(null);
   const [productionSceneRequest, setProductionSceneRequest] = useState<{
     sceneId: SceneId;
     nonce: number;
@@ -1769,6 +1778,11 @@ export default function App() {
           vaultClipCount={clips.length}
           initialManifestText={initialManifestText}
           initialSceneRequest={productionSceneRequest}
+          externalBeatRequest={pendingProductionBeat}
+          onPreviewActionPreset={(presetId) => {
+            setDioramaInitialPreset(presetId);
+            setDioramaShellTab('action');
+          }}
           scenarioId={hud.scenarioId}
         />
       </ErrorBoundary>
@@ -1794,8 +1808,21 @@ export default function App() {
         <div className="fixed inset-0 z-50 bg-[#071019]">
           <ErrorBoundary label="Action Studio" onReset={() => setDioramaShellTab(null)}>
             <DioramaPreviewShell
+              key={dioramaInitialPreset ?? 'default'}
               initialTab={dioramaShellTab}
-              onClose={() => setDioramaShellTab(null)}
+              initialPreset={dioramaInitialPreset}
+              onClose={() => {
+                setDioramaShellTab(null);
+                setDioramaInitialPreset(undefined);
+              }}
+              onAddBeatToProduction={(beat) => {
+                setPendingProductionBeat({ beat, nonce: Date.now() });
+                setProductionOpen(true);
+              }}
+              onSaveClipToVault={(clip) => {
+                handleAddClipToVault(clip);
+                setVaultOpen(true);
+              }}
             />
           </ErrorBoundary>
         </div>

@@ -77,6 +77,19 @@ import {
   type RegisteredTerrainId,
 } from '../sim/dioramaRegistry';
 import type { CamoPresetId } from '../sim/dioramaSeaAssets';
+import {
+  clampDioramaSpeed,
+  normalizeDioramaCameraMode,
+  resolveLightingMood,
+} from '../sim/dioramaLightingPresets';
+import {
+  renderTacticalOverlay,
+  type TacticalOverlaySpec,
+} from '../sim/dioramaTacticalOverlay';
+import {
+  renderVoxAutoMap,
+  type VoxMapSpec,
+} from '../sim/voxMaps';
 import { WORLD_TERRAIN_ATMOSPHERE, type WorldAtmospherePreset } from '../sim/dioramaWorldAssets';
 
 export type ProductionThemes = Record<Faction, FactionTheme>;
@@ -279,6 +292,7 @@ export interface ProductionRenderOptions extends SceneRenderOptions {
   renderMode?: RenderMode;
   sceneSpec?: SceneSpec;
   mapSpec?: MapSpec;
+  voxMapSpec?: VoxMapSpec;
   newspaperSpec?: NewspaperSpec;
   chartSpec?: ChartSpec;
   narration?: string;
@@ -318,6 +332,12 @@ export interface ProductionRenderOptions extends SceneRenderOptions {
   };
   /** Optional deterministic seed for 3D Diorama action choreography. */
   seed?: number;
+  /** Optional lighting mood preset ID (midnight_port, dawn_strike, etc.). */
+  mood?: string;
+  /** Optional playback speed multiplier (0.5 - 1.5) for 3D Diorama pacing. */
+  speed?: number;
+  /** Optional 2D Tactical Storytelling Overlay drawn after 3D frame blit. */
+  overlaySpec?: TacticalOverlaySpec;
 }
 
 export interface ShotCue {
@@ -400,6 +420,14 @@ export interface ShotCue {
   };
   /** Optional deterministic seed for 3D Diorama action choreography. */
   seed?: number;
+  /** Optional lighting mood preset ID (midnight_port, dawn_strike, etc.). */
+  mood?: string;
+  /** Optional playback speed multiplier (0.5 - 1.5) for 3D Diorama pacing. */
+  speed?: number;
+  /** Optional 2D Tactical Storytelling Overlay drawn after 3D frame blit. */
+  overlaySpec?: TacticalOverlaySpec;
+  /** Optional native Natural Earth 50m Vox-style animated map specification. */
+  voxMapSpec?: VoxMapSpec;
 }
 
 export function resolveShotThemes(
@@ -834,10 +862,12 @@ function buildDioramaSpecFromFields(fields: {
     Array.isArray(fields.camera?.keyframes) && fields.camera!.keyframes!.length > 0
       ? fields.camera!.keyframes!
       : defs.camera?.keyframes;
-  const rawMode = fields.camera?.mode as ActionCameraMode | undefined;
+  const normalizedMode = fields.camera?.mode
+    ? normalizeDioramaCameraMode(fields.camera.mode, defs.camera?.mode ?? 'auto')
+    : undefined;
   const mode: ActionCameraMode =
-    rawMode && VALID_DIORAMA_CAMERA_MODES.has(rawMode)
-      ? rawMode
+    normalizedMode && VALID_DIORAMA_CAMERA_MODES.has(normalizedMode)
+      ? normalizedMode
       : keyframes && keyframes.length > 0
         ? 'spline'
         : (defs.camera?.mode ?? 'auto');
@@ -1035,21 +1065,27 @@ function applyDioramaAtmosphere(
   rt: DioramaExportRuntime,
   atm: WorldAtmospherePreset,
   focusDist: number,
+  moodId?: string,
 ): void {
-  rt.skyUniforms.uTopColor.value.setHex(atm.skyTopHex);
-  rt.skyUniforms.uMidColor.value.setHex(atm.skyMidHex);
-  rt.skyUniforms.uHorizonColor.value.setHex(atm.skyHorizonHex);
-  rt.skyUniforms.uGlowColor.value.setHex(atm.horizonGlowHex ?? atm.skyHorizonHex);
-  rt.renderer.setClearColor(atm.fogHex, 1);
-  rt.scene.background = new THREE.Color(atm.fogHex);
+  const mood = resolveLightingMood(moodId, atm);
+  rt.skyUniforms.uTopColor.value.setHex(mood.skyTopHex);
+  rt.skyUniforms.uMidColor.value.setHex(mood.skyMidHex);
+  rt.skyUniforms.uHorizonColor.value.setHex(mood.skyHorizonHex);
+  rt.skyUniforms.uGlowColor.value.setHex(mood.horizonGlowHex ?? mood.skyHorizonHex);
+  rt.renderer.setClearColor(mood.fogHex, 1);
+  rt.renderer.toneMappingExposure = mood.exposure;
+  rt.scene.background = new THREE.Color(mood.fogHex);
   rt.scene.fog = new THREE.FogExp2(
-    atm.fogHex,
-    Math.min(atm.fogDensity, 0.62 / Math.max(30, focusDist)),
+    mood.fogHex,
+    Math.min(mood.fogDensity, 0.62 / Math.max(30, focusDist)),
   );
-  rt.hemi.color.setHex(atm.hemiSkyHex);
-  rt.hemi.groundColor.setHex(atm.hemiGroundHex);
-  rt.key.color.setHex(atm.keyHex);
-  rt.key.intensity = atm.keyIntensity;
+  rt.hemi.color.setHex(mood.hemiSkyHex);
+  rt.hemi.groundColor.setHex(mood.hemiGroundHex);
+  rt.hemi.intensity = mood.hemiIntensity;
+  rt.key.color.setHex(mood.keyHex);
+  rt.key.intensity = mood.keyIntensity;
+  rt.rim.color.setHex(mood.rimHex);
+  rt.rim.intensity = mood.rimIntensity;
 }
 
 function renderDioramaBeatTo2dCtx(
@@ -1085,6 +1121,8 @@ function renderDioramaBeatTo2dCtx(
     flagA: spec.flagA,
     flagB: spec.flagB,
     seed: spec.seed,
+    mood: opts.mood ?? '',
+    speed: clampDioramaSpeed(opts.speed),
   });
 
   if (!rt.activeScene || rt.activeBuildKey !== buildKey) {
@@ -1096,17 +1134,26 @@ function renderDioramaBeatTo2dCtx(
     const ctrl = createDioramaActionScene(spec);
     rt.scene.add(ctrl.sceneRoot);
     ctrl.getCameraFocusSphere(rt.focusSphere);
-    applyDioramaAtmosphere(rt, ctrl.getAtmosphere(), Math.max(24, rt.focusSphere.radius * 2.4));
+    applyDioramaAtmosphere(
+      rt,
+      ctrl.getAtmosphere(),
+      Math.max(24, rt.focusSphere.radius * 2.4),
+      opts.mood,
+    );
     rt.activeScene = ctrl;
     rt.activeBuildKey = buildKey;
   }
 
-  const evalT = Math.max(0, localT);
+  const speed = clampDioramaSpeed(opts.speed);
+  const evalT = Math.max(0, localT) * speed;
   const aspect = w / Math.max(1, h);
   rt.activeScene.update(evalT);
   rt.activeScene.evaluateActionCamera(rt.camera, evalT, aspect, spec.camera);
   rt.renderer.render(rt.scene, rt.camera);
   ctx.drawImage(rt.renderer.domElement, 0, 0, w, h);
+  if (opts.overlaySpec) {
+    renderTacticalOverlay(ctx, w, h, rt.camera, evalT, opts.overlaySpec);
+  }
   return true;
 }
 
@@ -1956,6 +2003,11 @@ function drawBaseSceneWithOverlays(
       );
       applyBeatGradePostPass(ctx, opts.grade, sceneAnimT, false, w, h);
       applyVisualFilterPass(ctx, w, h, sceneAnimT, activeVisualFilter, activeGlitch);
+    } else if (opts.voxMapSpec) {
+      renderVoxAutoMap(ctx, w, h, opts.voxMapSpec, sceneAnimT, sceneAnimDur);
+      applyStylePresetArchetypePostPass(ctx, activeStyle, w, h);
+      applyBeatGradePostPass(ctx, opts.grade, sceneAnimT, false, w, h);
+      applyVisualFilterPass(ctx, w, h, sceneAnimT, activeVisualFilter, activeGlitch);
     } else if (opts.mapSpec) {
       renderVoxGlobeMapBeat(
         ctx,
@@ -2165,6 +2217,7 @@ function buildShotRenderOpts(
     grade: shot.grade,
     sceneSpec: shot.sceneSpec,
     mapSpec: shot.mapSpec,
+    voxMapSpec: shot.voxMapSpec,
     newspaperSpec,
     chartSpec,
     narration: shot.voText,
@@ -2190,6 +2243,9 @@ function buildShotRenderOpts(
     flagB: shot.flagB,
     camera: shot.camera,
     seed: shot.seed,
+    mood: shot.mood,
+    speed: shot.speed,
+    overlaySpec: shot.overlaySpec,
     titleOverride: shot.voText
       ? activeVoCaptionChunk(
           shot.voText,

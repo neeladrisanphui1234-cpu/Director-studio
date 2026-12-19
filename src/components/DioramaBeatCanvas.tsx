@@ -25,6 +25,11 @@ import {
   type RegisteredTerrainId,
 } from '../sim/dioramaRegistry';
 import type { CamoPresetId } from '../sim/dioramaSeaAssets';
+import {
+  clampDioramaSpeed,
+  normalizeDioramaCameraMode,
+  resolveLightingMood,
+} from '../sim/dioramaLightingPresets';
 import { WORLD_TERRAIN_ATMOSPHERE, type WorldAtmospherePreset } from '../sim/dioramaWorldAssets';
 
 export interface DioramaBeatCanvasProps {
@@ -100,10 +105,12 @@ function resolveBeatToDioramaSpec(beat: ShotCue): DioramaActionBeatSpec {
     Array.isArray(beat.camera?.keyframes) && beat.camera!.keyframes!.length > 0
       ? beat.camera!.keyframes!
       : defs.camera?.keyframes;
-  const rawMode = beat.camera?.mode as ActionCameraMode | undefined;
+  const normalizedMode = beat.camera?.mode
+    ? normalizeDioramaCameraMode(beat.camera.mode, defs.camera?.mode ?? 'auto')
+    : undefined;
   const mode: ActionCameraMode =
-    rawMode && validCamModes.has(rawMode)
-      ? rawMode
+    normalizedMode && validCamModes.has(normalizedMode)
+      ? normalizedMode
       : keyframes && keyframes.length > 0
         ? 'spline'
         : (defs.camera?.mode ?? 'auto');
@@ -159,6 +166,8 @@ function makeBuildKey(beatIndex: number, beat: ShotCue): string {
     flagB: beat.flagB,
     camera: beat.camera,
     seed: beat.seed,
+    mood: beat.mood ?? '',
+    speed: clampDioramaSpeed(beat.speed),
   });
 }
 
@@ -309,21 +318,30 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
       let activeBuildKey = '';
       let lastRenderedSig = '';
 
-      const applyAtmosphere = (atm: WorldAtmospherePreset, focusDist: number) => {
-        skyUniforms.uTopColor.value.setHex(atm.skyTopHex);
-        skyUniforms.uMidColor.value.setHex(atm.skyMidHex);
-        skyUniforms.uHorizonColor.value.setHex(atm.skyHorizonHex);
-        skyUniforms.uGlowColor.value.setHex(atm.horizonGlowHex ?? atm.skyHorizonHex);
-        renderer.setClearColor(atm.fogHex, 1);
-        scene.background = new THREE.Color(atm.fogHex);
+      const applyAtmosphere = (
+        atm: WorldAtmospherePreset,
+        focusDist: number,
+        moodId?: string,
+      ) => {
+        const mood = resolveLightingMood(moodId, atm);
+        skyUniforms.uTopColor.value.setHex(mood.skyTopHex);
+        skyUniforms.uMidColor.value.setHex(mood.skyMidHex);
+        skyUniforms.uHorizonColor.value.setHex(mood.skyHorizonHex);
+        skyUniforms.uGlowColor.value.setHex(mood.horizonGlowHex ?? mood.skyHorizonHex);
+        renderer.setClearColor(mood.fogHex, 1);
+        renderer.toneMappingExposure = mood.exposure;
+        scene.background = new THREE.Color(mood.fogHex);
         scene.fog = new THREE.FogExp2(
-          atm.fogHex,
-          Math.min(atm.fogDensity, 0.62 / Math.max(30, focusDist)),
+          mood.fogHex,
+          Math.min(mood.fogDensity, 0.62 / Math.max(30, focusDist)),
         );
-        hemi.color.setHex(atm.hemiSkyHex);
-        hemi.groundColor.setHex(atm.hemiGroundHex);
-        key.color.setHex(atm.keyHex);
-        key.intensity = atm.keyIntensity;
+        hemi.color.setHex(mood.hemiSkyHex);
+        hemi.groundColor.setHex(mood.hemiGroundHex);
+        hemi.intensity = mood.hemiIntensity;
+        key.color.setHex(mood.keyHex);
+        key.intensity = mood.keyIntensity;
+        rim.color.setHex(mood.rimHex);
+        rim.intensity = mood.rimIntensity;
       };
 
       const syncViewportSize = (): { w: number; h: number; aspect: number } => {
@@ -358,7 +376,11 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
         const ctrl = createDioramaActionScene(spec);
         scene.add(ctrl.sceneRoot);
         ctrl.getCameraFocusSphere(focusSphere);
-        applyAtmosphere(ctrl.getAtmosphere(), Math.max(24, focusSphere.radius * 2.4));
+        applyAtmosphere(
+          ctrl.getAtmosphere(),
+          Math.max(24, focusSphere.radius * 2.4),
+          targetBeat.mood,
+        );
 
         activeScene = ctrl;
         activeBuildKey = nextKey;
@@ -384,7 +406,8 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
         if (!activeScene) return;
 
         const { aspect } = syncViewportSize();
-        const localT = Math.max(0, globalT - startToUse);
+        const speed = clampDioramaSpeed(beatToUse.speed);
+        const localT = Math.max(0, globalT - startToUse) * speed;
         const sig = `${activeBuildKey}|${localT.toFixed(4)}|${aspect.toFixed(4)}`;
         if (sig === lastRenderedSig) return;
         lastRenderedSig = sig;

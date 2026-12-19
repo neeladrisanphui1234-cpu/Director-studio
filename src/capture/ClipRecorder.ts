@@ -23,6 +23,7 @@ export interface DeterministicRecordOptions {
   cameraMode: CameraMode;
   opticsMode?: OpticsMode;
   shotTag?: string;
+  actionPreset?: string;
   autoCaptured: boolean;
   stepAndRenderFrame: (fixedDt: number) => StepTelemetrySnapshot;
   totalFrames?: number;
@@ -140,6 +141,7 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
     cameraMode,
     opticsMode = 'TAC_COLOR',
     shotTag,
+    actionPreset,
     autoCaptured,
     stepAndRenderFrame,
     totalFrames = 300,
@@ -181,6 +183,7 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
         cameraMode,
         opticsMode,
         shotTag,
+        actionPreset,
         autoCaptured,
         totalFrames,
         fps,
@@ -293,6 +296,7 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
           cameraMode,
           opticsMode,
           shotTag,
+          ...(actionPreset ? { actionPreset } : {}),
           createdAt: Date.now(),
           durationSec: Number((recordedFrames / fps).toFixed(2)),
           sizeBytes: blob.size,
@@ -405,6 +409,7 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
           cameraMode,
           opticsMode,
           shotTag,
+          ...(actionPreset ? { actionPreset } : {}),
           createdAt: Date.now(),
           durationSec: Number((recordedFrames / fps).toFixed(2)),
           sizeBytes: blob.size,
@@ -437,6 +442,7 @@ async function fallbackMediaRecorderClip(
   cameraMode: CameraMode,
   opticsMode: OpticsMode,
   shotTag: string | undefined,
+  actionPreset: string | undefined,
   autoCaptured: boolean,
   totalFrames: number,
   fps: number,
@@ -475,6 +481,7 @@ async function fallbackMediaRecorderClip(
         cameraMode,
         opticsMode,
         shotTag,
+        ...(actionPreset ? { actionPreset } : {}),
         createdAt: Date.now(),
         durationSec: Number((recordedFrames / fps).toFixed(2)),
         sizeBytes: blob.size,

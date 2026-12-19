@@ -866,6 +866,7 @@ export interface CapturedClip {
   cameraMode: CameraMode;
   opticsMode?: OpticsMode;
   shotTag?: string;
+  actionPreset?: string;
   createdAt: number;
   durationSec: number;
   sizeBytes: number;

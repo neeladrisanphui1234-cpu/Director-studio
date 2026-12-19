@@ -23,6 +23,11 @@ import {
 } from './coalitionUtils';
 import { drawTacticalBallisticMap2D } from './worldMapData';
 import {
+  buildDefaultVoxMapSpec,
+  renderVoxAutoMap,
+  type VoxMapSpec,
+} from './voxMaps';
+import {
   drawMastFlag,
   drawMountedFlag,
   drawTurretFlag,
@@ -169,6 +174,8 @@ export interface SceneRenderOptions {
   moodPalette?: 'auto' | 'dark_dusk' | 'midnight';
   /** Optional per-beat ISO flag override (e.g. 'JP', 'KR', 'KP', 'US') without changing theater faction. */
   flagOverride?: string;
+  /** Optional native Natural Earth 50m Vox-style animated map specification. */
+  voxMapSpec?: VoxMapSpec;
 }
 
 type C = CanvasRenderingContext2D;
@@ -195,6 +202,7 @@ interface S {
   moodPalette?: 'auto' | 'dark_dusk' | 'midnight';
   /** Optional per-beat ISO flag override (e.g. 'JP', 'KR', 'KP', 'US') without changing theater faction. */
   flagOverride?: string;
+  voxMapSpec?: VoxMapSpec;
 }
 
 /**
@@ -1729,6 +1737,7 @@ function isQuietOrInteriorVariant(variant: string): boolean {
     variant === 'CITY_NIGHT_CURFEW_SEARCHLIGHTS' ||
     variant === 'NIGHT_CURFEW_BLACKOUT' ||
     variant === 'MAP_PIN_STRIKE' ||
+    variant === 'VOX_AUTO_MAP' ||
     variant === 'FATHER_DAUGHTER_BUNKER_RADIO' ||
     variant === 'MEMORIAL_BOOTS_HELMET_FIELD' ||
     variant === 'SURRENDER_WHITE_FLAG_RUINS' ||
@@ -9571,6 +9580,7 @@ function isNonCombatEditorialVariant(variant: string): boolean {
     variant === 'CITY_NIGHT_CURFEW_SEARCHLIGHTS' ||
     variant === 'NIGHT_CURFEW_BLACKOUT' ||
     variant === 'MAP_PIN_STRIKE' ||
+    variant === 'VOX_AUTO_MAP' ||
     variant === 'FATHER_DAUGHTER_BUNKER_RADIO' ||
     variant === 'MEMORIAL_BOOTS_HELMET_FIELD' ||
     variant === 'SURRENDER_WHITE_FLAG_RUINS' ||
@@ -10045,7 +10055,8 @@ function drawForegroundFrame25D(s: S, kind: ArchetypeKind, isInterior: boolean):
     v === 'CYBER_GRID_BREACH' ||
     v === 'SATELLITE_RECON_ORBIT' ||
     v === 'EXOATMOSPHERE_INTERCEPT' ||
-    v === 'MAP_PIN_STRIKE'
+    v === 'MAP_PIN_STRIKE' ||
+    v === 'VOX_AUTO_MAP'
   ) {
     return;
   }
@@ -10249,6 +10260,7 @@ export function drawArchetype(
       coalitionB: opts.coalitionB,
       attackerSide: opts.attackerSide ?? 'B',
       moodPalette: opts.moodPalette,
+      voxMapSpec: opts.voxMapSpec,
     };
 
     const cinemaProfile = resolveCinemaProfile(s, kind, opts.sceneSpec);
@@ -10403,7 +10415,7 @@ export function drawArchetype(
     drawCinematicSpeedLines(s, cinemaProfile, kinetic.streakBoost);
     drawPatlaborTacticalGeometry(s, cinemaProfile);
     drawImpactFrameFlash(c, kinetic);
-    if (p.variant !== 'MAP_PIN_STRIKE') {
+    if (p.variant !== 'MAP_PIN_STRIKE' && p.variant !== 'VOX_AUTO_MAP') {
       drawOutcomeVariantOverlay(c, activeOutcome, u, effT);
     }
 
@@ -11835,6 +11847,10 @@ const PASS3: Record<string, (s: S) => void> = {
   ...createUrbanSpecOpsDrawers(PASS3_HELPERS),
   ...createCyberEconomyDrawers(PASS3_HELPERS),
   ...createAftermathDrawers(PASS3_HELPERS),
+  VOX_AUTO_MAP: (s) => {
+    const spec = s.voxMapSpec ?? buildDefaultVoxMapSpec(s.b.name || 'India', s.r.name || 'Pakistan');
+    renderVoxAutoMap(s.c, SCENE_W, SCENE_H, spec, s.t, s.duration);
+  },
 };
 
 function marchBase(s: S, horizon: number) {

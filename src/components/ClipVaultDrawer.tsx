@@ -111,9 +111,16 @@ export const ClipVaultDrawer: React.FC<ClipVaultDrawerProps> = ({
               />
             </div>
             <div className="w-full flex items-center justify-between text-xs text-slate-400">
-              <span className="truncate font-medium text-slate-200">
-                {activePreview.scenarioName} · {activePreview.cameraMode}
-              </span>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate font-medium text-slate-200">
+                  {activePreview.scenarioName} · {activePreview.cameraMode}
+                </span>
+                {activePreview.actionPreset && (
+                  <span className="shrink-0 rounded border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] text-amber-200">
+                    {activePreview.actionPreset}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setPreviewId(null)}
@@ -166,8 +173,15 @@ export const ClipVaultDrawer: React.FC<ClipVaultDrawerProps> = ({
 
                 {/* Metadata */}
                 <div className="flex-1 min-w-0">
-                  <div className="text-sm font-semibold text-slate-100 truncate">
-                    {clip.scenarioName}
+                  <div className="flex items-center gap-1.5">
+                    <div className="text-sm font-semibold text-slate-100 truncate">
+                      {clip.scenarioName}
+                    </div>
+                    {clip.actionPreset && (
+                      <span className="shrink-0 rounded border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] text-amber-200">
+                        {clip.actionPreset}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-400 font-mono-tabular">
                     <span>{clip.cameraMode}</span>

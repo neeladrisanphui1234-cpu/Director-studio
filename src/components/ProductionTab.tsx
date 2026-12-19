@@ -139,8 +139,30 @@ import {
   type KargilPlaybackSpeed,
 } from './KargilDebugToolbar';
 import { MiniFlagSvg } from './MiniFlagSvg';
-import { ACTION_REGISTRY, type CameraKeyframe } from '../sim/dioramaRegistry';
+import {
+  ACTION_REGISTRY,
+  BACKDROP_REGISTRY,
+  CAMO_REGISTRY,
+  TERRAIN_REGISTRY,
+  type ActionPresetId,
+  type ActionRegistryEntry,
+  type CameraKeyframe,
+  type RegisteredBackdropId,
+  type RegisteredTerrainId,
+} from '../sim/dioramaRegistry';
+import {
+  clampDioramaDuration,
+  clampDioramaFov,
+  clampDioramaSpeed,
+  defaultMoodForTerrain,
+  LIGHTING_MOOD_LIST,
+  normalizeDioramaCameraMode,
+  normalizeLightingMoodId,
+} from '../sim/dioramaLightingPresets';
 import { DioramaBeatCanvas, type DioramaBeatCanvasHandle } from './DioramaBeatCanvas';
+import { DioramaSceneGallery } from './DioramaSceneGallery';
+import type { TacticalOverlaySpec } from '../sim/dioramaTacticalOverlay';
+import type { VoxMapSpec } from '../sim/voxMaps';
 import { ErrorBoundary } from './ErrorBoundary';
 
 const TRIDENT_3D_DEMO_JSON = JSON.stringify(
@@ -253,6 +275,8 @@ interface ProductionTabProps {
   vaultClipCount?: number;
   initialManifestText?: string | null;
   initialSceneRequest?: { sceneId: SceneId; nonce: number } | null;
+  externalBeatRequest?: { beat: ShotCue; nonce: number } | null;
+  onPreviewActionPreset?: (presetId: ActionPresetId) => void;
   scenarioId?: ScenarioId;
 }
 
@@ -564,6 +588,8 @@ export function ProductionTab({
   vaultClipCount = 0,
   initialManifestText,
   initialSceneRequest,
+  externalBeatRequest,
+  onPreviewActionPreset,
   scenarioId,
 }: ProductionTabProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -1600,6 +1626,10 @@ export function ProductionTab({
                 keyframes?: CameraKeyframe[];
               };
               seed?: number;
+              mood?: string;
+              speed?: number;
+              overlaySpec?: TacticalOverlaySpec;
+              voxMapSpec?: VoxMapSpec;
             }>;
           };
 
@@ -1897,6 +1927,7 @@ export function ProductionTab({
               sfx: beat.sfx?.trim() || undefined,
               sceneSpec: guardedBeatSpec ?? resolved.def.sceneSpec,
               mapSpec: beat.mapSpec,
+              ...(beat.voxMapSpec ? { voxMapSpec: beat.voxMapSpec } : {}),
               newspaperSpec: autoNewspaperSpec,
               chartSpec: autoChartSpec,
               voText: narrationText,
@@ -1908,10 +1939,38 @@ export function ProductionTab({
                     camoB: beat.camoB,
                     flagA: beat.flagA,
                     flagB: beat.flagB,
-                    camera: beat.camera,
+                    camera: beat.camera
+                      ? {
+                          ...beat.camera,
+                          ...(beat.camera.mode
+                            ? {
+                                mode: normalizeDioramaCameraMode(
+                                  beat.camera.mode,
+                                  matchedActionEntry.defaults.camera?.mode ?? 'auto',
+                                ),
+                              }
+                            : {}),
+                          ...(typeof beat.camera.fov === 'number'
+                            ? { fov: clampDioramaFov(beat.camera.fov) }
+                            : {}),
+                        }
+                      : undefined,
                     seed: beat.seed,
+                    mood:
+                      normalizeLightingMoodId(beat.mood) ??
+                      defaultMoodForTerrain(
+                        (beat.world?.terrain as RegisteredTerrainId | undefined) ??
+                          matchedActionEntry.defaults.world.terrain,
+                      ),
+                    speed:
+                      typeof beat.speed === 'number'
+                        ? clampDioramaSpeed(beat.speed)
+                        : 1.0,
+                    ...(beat.overlaySpec ? { overlaySpec: beat.overlaySpec } : {}),
                   }
-                : {}),
+                : beat.overlaySpec
+                  ? { overlaySpec: beat.overlaySpec }
+                  : {}),
             });
           }
 
@@ -2111,6 +2170,48 @@ export function ProductionTab({
     setPastedScript(initialManifestText);
     loadTimelineFromText(initialManifestText);
   }, [initialManifestText, loadTimelineFromText]);
+
+  const appliedExternalBeatNonceRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!externalBeatRequest) return;
+    if (appliedExternalBeatNonceRef.current === externalBeatRequest.nonce) return;
+    appliedExternalBeatNonceRef.current = externalBeatRequest.nonce;
+    const incoming = externalBeatRequest.beat;
+    setShots((prev) => [
+      ...prev,
+      {
+        ...incoming,
+        beatNumber: prev.length + 1,
+      },
+    ]);
+    setMode('sequence');
+    setStatus(`Added 3D beat ${incoming.actionPreset ?? incoming.sceneId} from Action Studio.`);
+  }, [externalBeatRequest]);
+
+  const handleAddGalleryBeat = useCallback((entry: ActionRegistryEntry) => {
+    const nextBeat: ShotCue = {
+      sceneId: resolveActionPresetCatalogSceneId(entry.id),
+      actionPreset: entry.id,
+      durationSec: clampDioramaDuration(entry.defaults.duration),
+      explicitDuration: true,
+      mood: defaultMoodForTerrain(entry.defaults.world.terrain),
+      speed: 1.0,
+      world: { ...entry.defaults.world },
+      camoA: entry.defaults.camoA,
+      camoB: entry.defaults.camoB,
+      flagA: entry.defaults.flagA,
+      flagB: entry.defaults.flagB,
+      camera: {
+        mode: entry.defaults.camera?.mode ?? 'auto',
+        fov: clampDioramaFov(entry.defaults.camera?.fov ?? 42),
+      },
+      seed: entry.defaults.seed,
+      voText: entry.title,
+    };
+    setShots((prev) => [...prev, { ...nextBeat, beatNumber: prev.length + 1 }]);
+    setMode('sequence');
+    setStatus(`Added 3D beat: ${entry.title}`);
+  }, []);
 
   const appliedSceneReqNonceRef = useRef<number>(-1);
   useEffect(() => {
@@ -4247,6 +4348,12 @@ export function ProductionTab({
                     </div>
                   </div>
 
+                  <DioramaSceneGallery
+                    onPreviewInStudio={onPreviewActionPreset}
+                    onAddBeat={handleAddGalleryBeat}
+                    disabled={exporting}
+                  />
+
                   {pacedShots.length === 0 ? (
                     <div className="rounded-xl border border-dashed border-white/15 bg-black/30 p-3.5 text-center text-xs text-slate-400">
                       Previewing single scene <span className="font-semibold text-slate-200">{def.label}</span>. Paste a JSON manifest, click <span className="font-semibold text-sky-300">+ Video Clip</span>, or generate an AI script in Render &amp; Export.
@@ -4551,6 +4658,245 @@ export function ProductionTab({
                                 Cap: {(s.captionPos ?? 'top') === 'top' ? 'Top' : 'Bottom'}
                               </button>
                             </div>
+
+                            {s.actionPreset && ACTION_REGISTRY[s.actionPreset] && (() => {
+                              const entry = ACTION_REGISTRY[s.actionPreset!];
+                              const curTerrain =
+                                s.world?.terrain ?? entry.defaults.world.terrain;
+                              const curBackdrop =
+                                s.world?.backdrop ?? entry.defaults.world.backdrop;
+                              const curFireMode =
+                                typeof s.world?.fireMode === 'boolean'
+                                  ? s.world.fireMode
+                                  : entry.defaults.world.fireMode;
+                              const curCamoA = s.camoA ?? entry.defaults.camoA;
+                              const curCamoB = s.camoB ?? entry.defaults.camoB;
+                              const curMood =
+                                normalizeLightingMoodId(s.mood) ??
+                                defaultMoodForTerrain(curTerrain as RegisteredTerrainId);
+                              const curCamRaw =
+                                s.camera?.mode ?? entry.defaults.camera?.mode ?? 'auto';
+                              const curCamUi = curCamRaw === 'orbit' ? 'dome' : curCamRaw;
+                              const curDur = clampDioramaDuration(
+                                s.durationSec ?? entry.defaults.duration,
+                              );
+                              const curFov = clampDioramaFov(
+                                s.camera?.fov ?? entry.defaults.camera?.fov ?? 42,
+                              );
+                              const curSpeed = clampDioramaSpeed(s.speed ?? 1.0);
+                              return (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="space-y-1.5 border-t border-amber-400/20 pt-1.5"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1">
+                                    <span className="rounded border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-amber-200">
+                                      3D: {entry.shortLabel}
+                                    </span>
+
+                                    <select
+                                      value={curMood}
+                                      disabled={exporting}
+                                      aria-label="3D beat lighting mood"
+                                      onChange={(e) => updateBeat({ mood: e.target.value })}
+                                      className="rounded border border-violet-400/40 bg-black/60 px-1.5 py-0.5 text-[10px] text-violet-200"
+                                    >
+                                      {LIGHTING_MOOD_LIST.map((m) => (
+                                        <option key={m.id} value={m.id}>
+                                          {m.label}
+                                        </option>
+                                      ))}
+                                    </select>
+
+                                    <select
+                                      value={curTerrain}
+                                      disabled={exporting}
+                                      aria-label="3D beat terrain"
+                                      onChange={(e) =>
+                                        updateBeat({
+                                          world: {
+                                            terrain: e.target.value,
+                                            backdrop: curBackdrop,
+                                            fireMode: curFireMode,
+                                          },
+                                        })
+                                      }
+                                      className="rounded border border-white/15 bg-black/60 px-1.5 py-0.5 text-[10px] text-emerald-200"
+                                    >
+                                      {Object.values(TERRAIN_REGISTRY).map((t) => (
+                                        <option key={t.id} value={t.id}>
+                                          {t.label}
+                                        </option>
+                                      ))}
+                                    </select>
+
+                                    <select
+                                      value={curBackdrop}
+                                      disabled={exporting}
+                                      aria-label="3D beat backdrop"
+                                      onChange={(e) =>
+                                        updateBeat({
+                                          world: {
+                                            terrain: curTerrain,
+                                            backdrop: e.target.value,
+                                            fireMode: curFireMode,
+                                          },
+                                        })
+                                      }
+                                      className="rounded border border-white/15 bg-black/60 px-1.5 py-0.5 text-[10px] text-amber-200"
+                                    >
+                                      {Object.values(BACKDROP_REGISTRY).map((b) => (
+                                        <option key={b.id} value={b.id}>
+                                          {b.label}
+                                        </option>
+                                      ))}
+                                    </select>
+
+                                    <select
+                                      value={curCamoA}
+                                      disabled={exporting}
+                                      aria-label="3D beat Side A camo"
+                                      onChange={(e) => updateBeat({ camoA: e.target.value })}
+                                      className="rounded border border-cyan-500/35 bg-black/60 px-1.5 py-0.5 text-[10px] text-cyan-200"
+                                    >
+                                      {Object.values(CAMO_REGISTRY).map((c) => (
+                                        <option key={c.id} value={c.id}>
+                                          A: {c.label}
+                                        </option>
+                                      ))}
+                                    </select>
+
+                                    <select
+                                      value={curCamoB}
+                                      disabled={exporting}
+                                      aria-label="3D beat Side B camo"
+                                      onChange={(e) => updateBeat({ camoB: e.target.value })}
+                                      className="rounded border border-orange-500/35 bg-black/60 px-1.5 py-0.5 text-[10px] text-orange-200"
+                                    >
+                                      {Object.values(CAMO_REGISTRY).map((c) => (
+                                        <option key={c.id} value={c.id}>
+                                          B: {c.label}
+                                        </option>
+                                      ))}
+                                    </select>
+
+                                    <select
+                                      value={curCamUi}
+                                      disabled={exporting}
+                                      aria-label="3D beat camera mode"
+                                      onChange={(e) =>
+                                        updateBeat({
+                                          camera: {
+                                            ...s.camera,
+                                            mode: normalizeDioramaCameraMode(e.target.value),
+                                            fov: curFov,
+                                          },
+                                        })
+                                      }
+                                      className="rounded border border-amber-400/40 bg-black/60 px-1.5 py-0.5 text-[10px] text-amber-100"
+                                    >
+                                      <option value="auto">Cam: Auto</option>
+                                      <option value="chase">Cam: Chase</option>
+                                      <option value="dome">Cam: Dome</option>
+                                      <option value="low_angle">Cam: Low Angle</option>
+                                    </select>
+
+                                    <button
+                                      type="button"
+                                      disabled={exporting}
+                                      onClick={() =>
+                                        updateBeat({
+                                          world: {
+                                            terrain: curTerrain,
+                                            backdrop: curBackdrop,
+                                            fireMode: !curFireMode,
+                                          },
+                                        })
+                                      }
+                                      className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                                        curFireMode
+                                          ? 'border-orange-400/80 bg-orange-950/70 text-orange-200'
+                                          : 'border-white/15 bg-black/50 text-slate-300'
+                                      }`}
+                                    >
+                                      Fire {curFireMode ? 'ON' : 'OFF'}
+                                    </button>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-3 text-[10px] text-slate-300">
+                                    <label className="flex items-center gap-1">
+                                      <span className="font-mono text-slate-400">DUR</span>
+                                      <input
+                                        type="range"
+                                        min={2.5}
+                                        max={8.0}
+                                        step={0.1}
+                                        value={curDur}
+                                        disabled={exporting}
+                                        onChange={(e) =>
+                                          updateBeat({
+                                            durationSec: clampDioramaDuration(
+                                              parseFloat(e.target.value),
+                                            ),
+                                            explicitDuration: true,
+                                          })
+                                        }
+                                        className="h-1 w-16 accent-amber-400"
+                                      />
+                                      <span className="w-7 font-mono tabular-nums text-amber-200">
+                                        {curDur.toFixed(1)}s
+                                      </span>
+                                    </label>
+
+                                    <label className="flex items-center gap-1">
+                                      <span className="font-mono text-slate-400">FOV</span>
+                                      <input
+                                        type="range"
+                                        min={28}
+                                        max={65}
+                                        step={1}
+                                        value={curFov}
+                                        disabled={exporting}
+                                        onChange={(e) =>
+                                          updateBeat({
+                                            camera: {
+                                              ...s.camera,
+                                              mode: normalizeDioramaCameraMode(curCamUi),
+                                              fov: clampDioramaFov(parseInt(e.target.value, 10)),
+                                            },
+                                          })
+                                        }
+                                        className="h-1 w-16 accent-cyan-400"
+                                      />
+                                      <span className="w-6 font-mono tabular-nums text-cyan-200">
+                                        {curFov}°
+                                      </span>
+                                    </label>
+
+                                    <label className="flex items-center gap-1">
+                                      <span className="font-mono text-slate-400">SPD</span>
+                                      <input
+                                        type="range"
+                                        min={0.5}
+                                        max={1.5}
+                                        step={0.05}
+                                        value={curSpeed}
+                                        disabled={exporting}
+                                        onChange={(e) =>
+                                          updateBeat({
+                                            speed: clampDioramaSpeed(parseFloat(e.target.value)),
+                                          })
+                                        }
+                                        className="h-1 w-16 accent-emerald-400"
+                                      />
+                                      <span className="w-8 font-mono tabular-nums text-emerald-200">
+                                        {curSpeed.toFixed(2)}x
+                                      </span>
+                                    </label>
+                                  </div>
+                                </div>
+                              );
+                            })()}
                           </div>
                         );
                       })}
