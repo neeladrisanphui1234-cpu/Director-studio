@@ -56,6 +56,28 @@ import {
   scheduleContinuousCampaignAudio,
 } from '../sim/continuousCampaigns';
 import { disposeLiveSimCache, isLiveSimScene, renderLiveSimScene } from './LiveSimBridge';
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import {
+  createDioramaActionScene,
+  type ActionEventType,
+  type ActionSceneController,
+  type DioramaActionBeatSpec,
+} from '../sim/dioramaActionComposer';
+import {
+  ACTION_REGISTRY,
+  BACKDROP_REGISTRY,
+  CAMO_REGISTRY,
+  TERRAIN_REGISTRY,
+  type ActionCameraMode,
+  type ActionCameraSpec,
+  type ActionPresetId,
+  type CameraKeyframe,
+  type RegisteredBackdropId,
+  type RegisteredTerrainId,
+} from '../sim/dioramaRegistry';
+import type { CamoPresetId } from '../sim/dioramaSeaAssets';
+import { WORLD_TERRAIN_ATMOSPHERE, type WorldAtmospherePreset } from '../sim/dioramaWorldAssets';
 
 export type ProductionThemes = Record<Faction, FactionTheme>;
 export type { SceneRenderOptions };
@@ -155,6 +177,10 @@ export function resolveShotDuration(shot: ShotCue, pacing: PacingPresetId = 'sta
   }
   if (typeof shot.durationSec === 'number') {
     return Number(Math.max(0.5, shot.durationSec, voMin).toFixed(2));
+  }
+  const actionEntry = resolveActionRegistryEntry(shot.actionPreset);
+  if (actionEntry) {
+    return Number(Math.max(0.5, actionEntry.defaults.duration, voMin).toFixed(2));
   }
   const def = getSceneById(shot.sceneId, shot.sceneSpec);
   return resolvePacedDuration(def.durationSec, pacing, shot.voBuffer?.duration);
@@ -269,6 +295,28 @@ export interface ProductionRenderOptions extends SceneRenderOptions {
   glitch?: boolean;
   videoUrl?: string;
   videoName?: string;
+  /** Zero-based beat index for offscreen 3D Diorama rebuild tracking. */
+  beatIndex?: number;
+  /** Optional 29-unit 3D Diorama action preset ID (from ACTION_REGISTRY). */
+  actionPreset?: string;
+  /** Optional 3D Diorama world preset override. */
+  world?: { terrain?: string; backdrop?: string; fireMode?: boolean };
+  /** Optional 3D Diorama camo overrides for Side A and Side B. */
+  camoA?: string;
+  camoB?: string;
+  /** Optional 3D Diorama flag color overrides for Side A and Side B. */
+  flagA?: string;
+  flagB?: string;
+  /** Optional 3D Diorama camera configuration override. */
+  camera?: {
+    mode?: string;
+    pos?: [number, number, number];
+    target?: [number, number, number];
+    fov?: number;
+    keyframes?: CameraKeyframe[];
+  };
+  /** Optional deterministic seed for 3D Diorama action choreography. */
+  seed?: number;
 }
 
 export interface ShotCue {
@@ -330,6 +378,26 @@ export interface ShotCue {
   voText?: string;
   /** Decoded Orus TTS AudioBuffer backing this beat's VO. */
   voBuffer?: AudioBuffer;
+  /** Optional 29-unit 3D Diorama action preset ID (from ACTION_REGISTRY). */
+  actionPreset?: string;
+  /** Optional 3D Diorama world preset override. */
+  world?: { terrain?: string; backdrop?: string; fireMode?: boolean };
+  /** Optional 3D Diorama camo overrides for Side A and Side B. */
+  camoA?: string;
+  camoB?: string;
+  /** Optional 3D Diorama flag color overrides for Side A and Side B. */
+  flagA?: string;
+  flagB?: string;
+  /** Optional 3D Diorama camera configuration override. */
+  camera?: {
+    mode?: string;
+    pos?: [number, number, number];
+    target?: [number, number, number];
+    fov?: number;
+    keyframes?: CameraKeyframe[];
+  };
+  /** Optional deterministic seed for 3D Diorama action choreography. */
+  seed?: number;
 }
 
 export function resolveShotThemes(
@@ -667,6 +735,352 @@ export function clearPooledExportCanvases(): void {
     resetCanvasContext(pooledThumbCtx, pooledThumbCanvas.width, pooledThumbCanvas.height, true);
   }
   disposeLiveSimCache();
+  disposeDioramaExportRuntime();
+}
+
+// ============================================================================
+// Persistent Offscreen WebGL Renderer for 3D Diorama Offline Export
+// ============================================================================
+
+interface DioramaExportRuntime {
+  renderer: THREE.WebGLRenderer;
+  scene: THREE.Scene;
+  camera: THREE.PerspectiveCamera;
+  hemi: THREE.HemisphereLight;
+  key: THREE.DirectionalLight;
+  rim: THREE.DirectionalLight;
+  skyGeo: THREE.SphereGeometry;
+  skyMat: THREE.ShaderMaterial;
+  skyUniforms: {
+    uTopColor: { value: THREE.Color };
+    uMidColor: { value: THREE.Color };
+    uHorizonColor: { value: THREE.Color };
+  };
+  pmrem: THREE.PMREMGenerator;
+  envRT: THREE.WebGLRenderTarget;
+  focusSphere: THREE.Sphere;
+  activeScene: ActionSceneController | null;
+  activeBuildKey: string;
+  width: number;
+  height: number;
+}
+
+let dioramaExportGl: DioramaExportRuntime | null = null;
+const VALID_DIORAMA_CAMERA_MODES = new Set<ActionCameraMode>([
+  'auto',
+  'orbit',
+  'chase',
+  'flyby',
+  'topdown',
+  'low_angle',
+  'manual',
+  'spline',
+]);
+
+function resolveActionRegistryEntry(actionPreset?: string) {
+  if (!actionPreset) return undefined;
+  const norm = actionPreset.trim().toUpperCase().replace(/[\s-]+/g, '_');
+  return ACTION_REGISTRY[norm];
+}
+
+function buildDioramaSpecFromFields(fields: {
+  actionPreset?: string;
+  durationSec?: number;
+  world?: { terrain?: string; backdrop?: string; fireMode?: boolean };
+  camoA?: string;
+  camoB?: string;
+  flagA?: string;
+  flagB?: string;
+  camera?: {
+    mode?: string;
+    pos?: [number, number, number];
+    target?: [number, number, number];
+    fov?: number;
+    keyframes?: CameraKeyframe[];
+  };
+  seed?: number;
+}): DioramaActionBeatSpec | null {
+  const entry = resolveActionRegistryEntry(fields.actionPreset);
+  if (!entry) return null;
+  const defs = entry.defaults;
+
+  const terrainRaw = fields.world?.terrain;
+  const terrain: RegisteredTerrainId =
+    terrainRaw && TERRAIN_REGISTRY[terrainRaw as RegisteredTerrainId]
+      ? (terrainRaw as RegisteredTerrainId)
+      : defs.world.terrain;
+
+  const backdropRaw = fields.world?.backdrop;
+  const backdrop: RegisteredBackdropId =
+    backdropRaw && BACKDROP_REGISTRY[backdropRaw as RegisteredBackdropId]
+      ? (backdropRaw as RegisteredBackdropId)
+      : defs.world.backdrop;
+
+  const camoA: CamoPresetId =
+    fields.camoA && CAMO_REGISTRY[fields.camoA as CamoPresetId]
+      ? (fields.camoA as CamoPresetId)
+      : defs.camoA;
+  const camoB: CamoPresetId =
+    fields.camoB && CAMO_REGISTRY[fields.camoB as CamoPresetId]
+      ? (fields.camoB as CamoPresetId)
+      : defs.camoB;
+
+  const keyframes =
+    Array.isArray(fields.camera?.keyframes) && fields.camera!.keyframes!.length > 0
+      ? fields.camera!.keyframes!
+      : defs.camera?.keyframes;
+  const rawMode = fields.camera?.mode as ActionCameraMode | undefined;
+  const mode: ActionCameraMode =
+    rawMode && VALID_DIORAMA_CAMERA_MODES.has(rawMode)
+      ? rawMode
+      : keyframes && keyframes.length > 0
+        ? 'spline'
+        : (defs.camera?.mode ?? 'auto');
+
+  const camera: ActionCameraSpec = {
+    mode,
+    ...(fields.camera?.pos ? { pos: fields.camera.pos } : defs.camera?.pos ? { pos: defs.camera.pos } : {}),
+    ...(fields.camera?.target
+      ? { target: fields.camera.target }
+      : defs.camera?.target
+        ? { target: defs.camera.target }
+        : {}),
+    ...(typeof fields.camera?.fov === 'number'
+      ? { fov: fields.camera.fov }
+      : typeof defs.camera?.fov === 'number'
+        ? { fov: defs.camera.fov }
+        : {}),
+    ...(keyframes && keyframes.length > 0 ? { keyframes } : {}),
+  };
+
+  return {
+    actionPreset: entry.id as ActionPresetId,
+    duration: fields.durationSec ?? defs.duration,
+    world: {
+      terrain,
+      backdrop,
+      fireMode:
+        typeof fields.world?.fireMode === 'boolean' ? fields.world.fireMode : defs.world.fireMode,
+    },
+    camera,
+    camoA,
+    camoB,
+    flagA: fields.flagA ?? defs.flagA,
+    flagB: fields.flagB ?? defs.flagB,
+    seed: typeof fields.seed === 'number' ? fields.seed : defs.seed,
+  };
+}
+
+export function disposeDioramaExportRuntime(): void {
+  if (!dioramaExportGl) return;
+  const rt = dioramaExportGl;
+  dioramaExportGl = null;
+  if (rt.activeScene) {
+    try {
+      rt.scene.remove(rt.activeScene.sceneRoot);
+      rt.activeScene.dispose();
+    } catch {
+      // ignore disposal errors during teardown
+    }
+    rt.activeScene = null;
+  }
+  rt.activeBuildKey = '';
+  try {
+    rt.skyGeo.dispose();
+    rt.skyMat.dispose();
+    rt.envRT.dispose();
+    rt.pmrem.dispose();
+    rt.renderer.dispose();
+  } catch {
+    // ignore WebGL cleanup errors
+  }
+}
+
+function getOrCreateDioramaExportRuntime(w: number, h: number): DioramaExportRuntime | null {
+  if (typeof document === 'undefined') return null;
+  if (!dioramaExportGl) {
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        powerPreference: 'high-performance',
+        alpha: false,
+        preserveDrawingBuffer: true,
+      });
+    } catch {
+      return null;
+    }
+
+    renderer.setPixelRatio(1);
+    renderer.setSize(w, h, false);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.shadowMap.enabled = false;
+
+    const scene = new THREE.Scene();
+    const initAtm = WORLD_TERRAIN_ATMOSPHERE.ocean;
+    scene.background = new THREE.Color(initAtm.fogHex);
+    scene.fog = new THREE.FogExp2(initAtm.fogHex, initAtm.fogDensity);
+
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
+    scene.environment = envRT.texture;
+    scene.environmentIntensity = 0.38;
+
+    const camera = new THREE.PerspectiveCamera(42, w / Math.max(1, h), 0.2, 500);
+
+    const hemi = new THREE.HemisphereLight(initAtm.hemiSkyHex, initAtm.hemiGroundHex, 1.05);
+    scene.add(hemi);
+
+    const key = new THREE.DirectionalLight(initAtm.keyHex, initAtm.keyIntensity);
+    key.position.set(-18, 28, 20);
+    scene.add(key);
+
+    const rim = new THREE.DirectionalLight(0x88cbe2, 0.74);
+    rim.position.set(18, 12, -24);
+    scene.add(rim);
+
+    const skyGeo = new THREE.SphereGeometry(260, 32, 20);
+    const skyUniforms = {
+      uTopColor: { value: new THREE.Color(initAtm.skyTopHex) },
+      uMidColor: { value: new THREE.Color(initAtm.skyMidHex) },
+      uHorizonColor: { value: new THREE.Color(initAtm.skyHorizonHex) },
+    };
+    const skyMat = new THREE.ShaderMaterial({
+      uniforms: skyUniforms,
+      vertexShader: `
+        varying vec3 vDir;
+        void main() {
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uTopColor;
+        uniform vec3 uMidColor;
+        uniform vec3 uHorizonColor;
+        varying vec3 vDir;
+        void main() {
+          float h = clamp(vDir.y, 0.0, 1.0);
+          vec3 col = mix(uHorizonColor, uMidColor, smoothstep(0.0, 0.25, h));
+          col = mix(col, uTopColor, smoothstep(0.22, 0.7, h));
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+    });
+    const skyDome = new THREE.Mesh(skyGeo, skyMat);
+    scene.add(skyDome);
+
+    dioramaExportGl = {
+      renderer,
+      scene,
+      camera,
+      hemi,
+      key,
+      rim,
+      skyGeo,
+      skyMat,
+      skyUniforms,
+      pmrem,
+      envRT,
+      focusSphere: new THREE.Sphere(),
+      activeScene: null,
+      activeBuildKey: '',
+      width: w,
+      height: h,
+    };
+  }
+
+  if (dioramaExportGl.width !== w || dioramaExportGl.height !== h) {
+    dioramaExportGl.width = w;
+    dioramaExportGl.height = h;
+    dioramaExportGl.renderer.setSize(w, h, false);
+    dioramaExportGl.camera.aspect = w / Math.max(1, h);
+    dioramaExportGl.camera.updateProjectionMatrix();
+  }
+  return dioramaExportGl;
+}
+
+function applyDioramaAtmosphere(
+  rt: DioramaExportRuntime,
+  atm: WorldAtmospherePreset,
+  focusDist: number,
+): void {
+  rt.skyUniforms.uTopColor.value.setHex(atm.skyTopHex);
+  rt.skyUniforms.uMidColor.value.setHex(atm.skyMidHex);
+  rt.skyUniforms.uHorizonColor.value.setHex(atm.skyHorizonHex);
+  rt.renderer.setClearColor(atm.fogHex, 1);
+  rt.scene.background = new THREE.Color(atm.fogHex);
+  rt.scene.fog = new THREE.FogExp2(
+    atm.fogHex,
+    Math.min(atm.fogDensity, 0.62 / Math.max(30, focusDist)),
+  );
+  rt.hemi.color.setHex(atm.hemiSkyHex);
+  rt.hemi.groundColor.setHex(atm.hemiGroundHex);
+  rt.key.color.setHex(atm.keyHex);
+  rt.key.intensity = atm.keyIntensity;
+}
+
+function renderDioramaBeatTo2dCtx(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  localT: number,
+  opts: ProductionRenderOptions,
+): boolean {
+  const spec = buildDioramaSpecFromFields({
+    actionPreset: opts.actionPreset,
+    durationSec: opts.durationOverride,
+    world: opts.world,
+    camoA: opts.camoA,
+    camoB: opts.camoB,
+    flagA: opts.flagA,
+    flagB: opts.flagB,
+    camera: opts.camera,
+    seed: opts.seed,
+  });
+  if (!spec) return false;
+
+  const rt = getOrCreateDioramaExportRuntime(w, h);
+  if (!rt) return false;
+
+  const buildKey = JSON.stringify({
+    beatIndex: opts.beatIndex ?? -1,
+    actionPreset: spec.actionPreset,
+    duration: spec.duration,
+    world: spec.world,
+    camoA: spec.camoA,
+    camoB: spec.camoB,
+    flagA: spec.flagA,
+    flagB: spec.flagB,
+    seed: spec.seed,
+  });
+
+  if (!rt.activeScene || rt.activeBuildKey !== buildKey) {
+    if (rt.activeScene) {
+      rt.scene.remove(rt.activeScene.sceneRoot);
+      rt.activeScene.dispose();
+      rt.activeScene = null;
+    }
+    const ctrl = createDioramaActionScene(spec);
+    rt.scene.add(ctrl.sceneRoot);
+    ctrl.getCameraFocusSphere(rt.focusSphere);
+    applyDioramaAtmosphere(rt, ctrl.getAtmosphere(), Math.max(24, rt.focusSphere.radius * 2.4));
+    rt.activeScene = ctrl;
+    rt.activeBuildKey = buildKey;
+  }
+
+  const evalT = Math.max(0, localT);
+  const aspect = w / Math.max(1, h);
+  rt.activeScene.update(evalT);
+  rt.activeScene.evaluateActionCamera(rt.camera, evalT, aspect, spec.camera);
+  rt.renderer.render(rt.scene, rt.camera);
+  ctx.drawImage(rt.renderer.domElement, 0, 0, w, h);
+  return true;
 }
 
 let pooledThumbCanvas: HTMLCanvasElement | null = null;
@@ -1449,6 +1863,18 @@ function drawBaseSceneWithOverlays(
     }
   }
 
+  const activeDioramaEntry = resolveActionRegistryEntry(opts.actionPreset);
+
+  const tryRenderDioramaBeat = (): boolean => {
+    if (!activeDioramaEntry) return false;
+    try {
+      const localT = Math.max(0, t);
+      return renderDioramaBeatTo2dCtx(ctx, w, h, localT, opts);
+    } catch {
+      return false;
+    }
+  };
+
   const tryRenderThreeStage = (): boolean => {
     if (
       (opts.renderMode ?? vox.renderMode ?? '2D') !== '3D' ||
@@ -1479,6 +1905,7 @@ function drawBaseSceneWithOverlays(
 
   resetCanvasContext(ctx, w, h, true);
   ctx.save();
+  let renderedDioramaBeat = false;
   try {
     const burnInCaptions = opts.burnInCaptions ?? false;
     if (isVideoClip) {
@@ -1516,6 +1943,9 @@ function drawBaseSceneWithOverlays(
       applyStylePresetArchetypePostPass(ctx, activeStyle, w, h);
       applyBeatGradePostPass(ctx, opts.grade, sceneAnimT, false, w, h);
       applyVisualFilterPass(ctx, w, h, sceneAnimT, activeVisualFilter, activeGlitch);
+    } else if ((renderedDioramaBeat = tryRenderDioramaBeat())) {
+      applyBeatGradePostPass(ctx, opts.grade, Math.max(0, t), false, w, h);
+      applyVisualFilterPass(ctx, w, h, Math.max(0, t), activeVisualFilter, activeGlitch);
     } else if (tryRenderThreeStage()) {
       applyStylePresetArchetypePostPass(ctx, activeStyle, w, h);
       applyBeatGradePostPass(ctx, opts.grade, sceneAnimT, false, w, h);
@@ -1628,11 +2058,11 @@ function drawBaseSceneWithOverlays(
       const isPaperBeat = Boolean(activeNewspaperSpec);
       const isChartBeat = Boolean(activeChartSpec);
       applyCinematicGrade(ctx, w, h, sceneAnimT, {
-        intensity: isPaperBeat || isContinuousLevel ? 0.34 : isChartBeat ? 0.62 : 0.88,
-        threatWarmth: isPaperBeat || isChartBeat || isContinuousLevel ? 0 : 0.34,
+        intensity: isPaperBeat || isContinuousLevel ? 0.34 : renderedDioramaBeat ? 0.28 : isChartBeat ? 0.62 : 0.88,
+        threatWarmth: isPaperBeat || isChartBeat || isContinuousLevel || renderedDioramaBeat ? 0 : 0.34,
         stylePreset: activeStyle,
         beatGrade: opts.grade,
-        lightShafts: !isPaperBeat && !isChartBeat && !opts.mapSpec && !isContinuousLevel,
+        lightShafts: !isPaperBeat && !isChartBeat && !opts.mapSpec && !isContinuousLevel && !renderedDioramaBeat,
       });
     } finally {
       ctx.restore();
@@ -1679,6 +2109,7 @@ function buildShotRenderOpts(
   era?: HistoricalEra,
   aspectRatio?: AspectRatioMode,
   prevCameraMode?: CameraMode | string,
+  beatIndex?: number,
 ): ProductionRenderOptions {
   const newspaperSpec =
     shot.newspaperSpec ??
@@ -1692,6 +2123,7 @@ function buildShotRenderOpts(
       : undefined);
   return {
     isBeatOne,
+    beatIndex,
     durationOverride: dur,
     pacing,
     voxStyle,
@@ -1723,6 +2155,14 @@ function buildShotRenderOpts(
     glitch: Boolean(shot.glitch),
     videoUrl: shot.videoUrl,
     videoName: shot.videoName,
+    actionPreset: shot.actionPreset,
+    world: shot.world,
+    camoA: shot.camoA,
+    camoB: shot.camoB,
+    flagA: shot.flagA,
+    flagB: shot.flagB,
+    camera: shot.camera,
+    seed: shot.seed,
     titleOverride: shot.voText
       ? activeVoCaptionChunk(
           shot.voText,
@@ -1855,6 +2295,7 @@ export function renderShotList(
         era,
         activeAspect,
         i > 0 ? shots[i - 1].cameraMode : undefined,
+        i,
       );
 
       const prevMode = i > 0 ? resolveCameraMode(shots[i - 1].cameraMode) : undefined;
@@ -1882,11 +2323,12 @@ export function renderShotList(
           era,
           activeAspect,
           i > 1 ? shots[i - 2].cameraMode : undefined,
+          i - 1,
         );
         const prevBuf = getPooledCanvas(w, h);
         const currBuf = getTransitionInCanvas(w, h);
         if (prevBuf && currBuf) {
-          const prevKey = `${i - 1}|${prevShot.sceneId}|${prevLocal.toFixed(4)}|${w}x${h}|${prevThemes.blue.id}|${prevThemes.red.id}|${prevShot.cameraMode ?? ''}|${voxStyle.stylePreset ?? ''}`;
+          const prevKey = `${i - 1}|${prevShot.sceneId}|${prevShot.actionPreset ?? ''}|${prevShot.world?.backdrop ?? ''}|${prevShot.camera?.mode ?? ''}|${prevLocal.toFixed(4)}|${w}x${h}|${prevThemes.blue.id}|${prevThemes.red.id}|${prevShot.cameraMode ?? ''}|${voxStyle.stylePreset ?? ''}`;
           if (lastCachedPrevTransitionKey !== prevKey) {
             renderProductionScene(prevBuf.ctx, prevShot.sceneId, prevLocal, prevThemes, {
               ...prevOpts,
@@ -2102,6 +2544,59 @@ function resolveEventSfxTier(
   return defaultTier;
 }
 
+function mapActionEventToTimeline(
+  evtType: ActionEventType,
+  label: string,
+  presetId: ActionPresetId,
+): { type: TimelineEventType; tier: SfxTier; detail: string } {
+  const cleanLabel = label?.trim() || evtType;
+  switch (evtType) {
+    case 'launch':
+      return {
+        type: presetId === 'GROUND_TANK_DUEL' ? 'cannon_fire' : 'missile_launch',
+        tier: 2,
+        detail: `[3D launch] ${cleanLabel}`,
+      };
+    case 'burst':
+      return {
+        type: 'rifle_burst',
+        tier: 2,
+        detail: `[3D burst] ${cleanLabel}`,
+      };
+    case 'impact':
+      return {
+        type: 'rpg_hit',
+        tier: 1,
+        detail: `[3D impact] ${cleanLabel}`,
+      };
+    case 'explosion':
+      return {
+        type: 'intercept_blast',
+        tier: 1,
+        detail: `[3D explosion] ${cleanLabel}`,
+      };
+    case 'flare':
+      return {
+        type: 'rifle_burst',
+        tier: 3,
+        detail: `[3D flare] ${cleanLabel}`,
+      };
+    case 'fire_start':
+      return {
+        type: 'cannon_fire',
+        tier: 3,
+        detail: `[3D fire_start] ${cleanLabel}`,
+      };
+    case 'lock':
+    default:
+      return {
+        type: 'beat_cut',
+        tier: 3,
+        detail: `[3D lock] ${cleanLabel}`,
+      };
+  }
+}
+
 export function collectTimelineExportEvents(
   shots: ShotCue[],
   pacing: PacingPresetId = 'standard',
@@ -2119,10 +2614,11 @@ export function collectTimelineExportEvents(
       !shot.mapSpec && shotEra !== 'MODERN'
         ? applyEraGuardrails(shot.sceneId, shotEra, shot.voText ?? '')
         : { sceneId: shot.sceneId };
-    const effectiveId = guarded.sceneId;
-    const def = getSceneById(effectiveId, shot.sceneSpec);
+    const actionEntry = resolveActionRegistryEntry(shot.actionPreset);
+    const effectiveId = actionEntry ? actionEntry.id : guarded.sceneId;
+    const def = getSceneById(guarded.sceneId, shot.sceneSpec);
     const beatDur = resolveShotDuration(shot, pacing);
-    const sceneMeta = resolveSceneSfxTier(def.archetype, effectiveId, shot.sfx);
+    const sceneMeta = resolveSceneSfxTier(def.archetype, guarded.sceneId, shot.sfx);
     const effectiveTail: AmbientTailMode = shot.ambientTail ?? sceneMeta.ambientTail;
 
     const push = (
@@ -2146,7 +2642,51 @@ export function collectTimelineExportEvents(
       });
     };
 
-    push(beatStart, 'beat_cut', i + 1, effectiveId, def.label, 3);
+    push(
+      beatStart,
+      'beat_cut',
+      i + 1,
+      effectiveId,
+      actionEntry ? `${actionEntry.title} (${shot.world?.backdrop ?? actionEntry.defaults.world.backdrop})` : def.label,
+      3,
+    );
+
+    if (actionEntry) {
+      const dioramaSpec = buildDioramaSpecFromFields({
+        actionPreset: shot.actionPreset,
+        durationSec: beatDur,
+        world: shot.world,
+        camoA: shot.camoA,
+        camoB: shot.camoB,
+        flagA: shot.flagA,
+        flagB: shot.flagB,
+        camera: shot.camera,
+        seed: shot.seed,
+      });
+      if (dioramaSpec) {
+        const sceneCtrl = createDioramaActionScene(dioramaSpec);
+        try {
+          const ctrlDur = Math.max(0.5, sceneCtrl.getDuration());
+          const actionEvents = sceneCtrl.getEvents();
+          for (const aEvt of actionEvents) {
+            const clampedLocal = Math.max(0, Math.min(beatDur - 0.01, (aEvt.t / ctrlDur) * beatDur));
+            const mapped = mapActionEventToTimeline(aEvt.type, aEvt.label, dioramaSpec.actionPreset);
+            push(
+              beatStart + clampedLocal,
+              mapped.type,
+              i + 1,
+              dioramaSpec.actionPreset,
+              mapped.detail,
+              mapped.tier,
+            );
+          }
+        } finally {
+          sceneCtrl.dispose();
+        }
+      }
+      beatStart += beatDur;
+      continue;
+    }
 
     const continuousSpec = getContinuousCampaignSpec(effectiveId);
     if (continuousSpec) {
@@ -2788,6 +3328,7 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
   } finally {
     yielder.dispose();
     clearPooledExportCanvases();
+    disposeDioramaExportRuntime();
     try {
       if (videoEncoder.state !== 'closed') videoEncoder.close();
     } catch {

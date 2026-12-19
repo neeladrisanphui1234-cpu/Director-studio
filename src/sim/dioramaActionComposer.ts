@@ -21,8 +21,21 @@ import {
   UNIT_REGISTRY,
 } from './dioramaRegistry';
 
+import {
+  evaluateCameraKeyframes,
+  type CameraKeyframe,
+  type CameraKeyframeEase,
+} from './dioramaAutoFrame';
+
 export type { ActionEventType, ActionScaleOverrideMap, ActionTimelineEvent } from './dioramaActionBeats';
-export type { ActionCameraMode, ActionCameraSpec, ActionPresetId, ActionRegistryEntry } from './dioramaRegistry';
+export type {
+  ActionCameraMode,
+  ActionCameraSpec,
+  ActionPresetId,
+  ActionRegistryEntry,
+  CameraKeyframe,
+  CameraKeyframeEase,
+} from './dioramaRegistry';
 
 export interface DioramaActionBeatSpec {
   actionPreset: ActionPresetId;
@@ -233,6 +246,16 @@ export function createDioramaActionScene(
     const camSpec = cameraOverride ?? spec.camera;
     const mode: ActionCameraMode = camSpec.mode ?? 'auto';
     const safeT = Number.isFinite(t) ? t : 0;
+    const hasKeyframes = Array.isArray(camSpec.keyframes) && camSpec.keyframes.length > 0;
+
+    if ((mode === 'spline' || hasKeyframes) && camSpec.keyframes && camSpec.keyframes.length > 0) {
+      if (evaluateCameraKeyframes(camera, camSpec.keyframes, safeT, _lookTarget)) {
+        if (outLookTarget) outLookTarget.copy(_lookTarget);
+        return;
+      }
+    }
+
+    camera.up.set(0, 1, 0);
 
     if (typeof camSpec.fov === 'number' && Number.isFinite(camSpec.fov)) {
       const clampedFov = Math.max(25, Math.min(75, camSpec.fov));

@@ -139,6 +139,105 @@ import {
   type KargilPlaybackSpeed,
 } from './KargilDebugToolbar';
 import { MiniFlagSvg } from './MiniFlagSvg';
+import { ACTION_REGISTRY, type CameraKeyframe } from '../sim/dioramaRegistry';
+import { DioramaBeatCanvas, type DioramaBeatCanvasHandle } from './DioramaBeatCanvas';
+
+const TRIDENT_3D_DEMO_JSON = JSON.stringify(
+  {
+    title: '3D TRIDENT DEMO',
+    theaterLabel: 'NAVAL CHOKEPOINT · 3D DIORAMA',
+    flags: ['INDIA', 'PAKISTAN'],
+    aspectRatio: '9:16',
+    beats: [
+      {
+        actionPreset: 'NAVAL_MISSILE_STRIKE',
+        durationSec: 4.0,
+        world: { terrain: 'ocean', backdrop: 'open_sea' },
+        camera: { mode: 'low_angle' },
+        voText: 'Fast attack craft clears open water with sea-skimming anti-ship launch.',
+      },
+      {
+        actionPreset: 'CIWS_INTERCEPT',
+        durationSec: 4.0,
+        world: { terrain: 'ocean', backdrop: 'harbor_cranes' },
+        camera: { mode: 'orbit' },
+        voText: 'Harbor escort tracks inbound seeker and engages rotary CIWS defense.',
+      },
+      {
+        actionPreset: 'NAVAL_MISSILE_STRIKE',
+        durationSec: 4.5,
+        world: { terrain: 'ocean', backdrop: 'fuel_tanks', fireMode: false },
+        camera: { mode: 'chase' },
+        voText: 'Terminal strike impacts coastal fuel depot and ignites storage tanks.',
+      },
+    ],
+  },
+  null,
+  2,
+);
+
+const FPV_SPLINE_TEST_JSON = JSON.stringify(
+  {
+    title: 'FPV DRONE PASS TEST',
+    theaterLabel: 'COASTAL DEPOT · FPV SPLINE',
+    flags: ['INDIA', 'PAKISTAN'],
+    aspectRatio: '9:16',
+    beats: [
+      {
+        id: 'drone_pass',
+        actionPreset: 'NAVAL_MISSILE_STRIKE',
+        durationSec: 6.0,
+        world: { terrain: 'ocean', backdrop: 'fuel_tanks', fireMode: false },
+        camera: {
+          mode: 'spline',
+          keyframes: [
+            { t: 0.0, pos: [-19.5, 3.2, 11.2], target: [-9.0, 1.4, 3.5], fov: 54, roll: -4, ease: 'smooth' },
+            { t: 1.4, pos: [-11.8, 3.8, 7.6], target: [-6.5, 2.4, -3.0], fov: 58, roll: -11, ease: 'smooth' },
+            { t: 2.8, pos: [-0.8, 6.6, -7.8], target: [-5.4, 3.8, -19.5], fov: 62, roll: 14, ease: 'smooth' },
+            { t: 3.9, pos: [8.6, 4.8, -15.6], target: [-4.6, 4.2, -25.2], fov: 52, roll: 10, ease: 'smooth' },
+            { t: 5.0, pos: [12.5, 8.8, -8.2], target: [-3.5, 3.6, -24.0], fov: 46, roll: -5, ease: 'smooth' },
+            { t: 6.0, pos: [6.8, 16.5, 6.5], target: [-4.2, 2.8, -16.5], fov: 42, roll: 0, ease: 'smooth' },
+          ],
+        },
+        voText: 'One-take FPV pass tracks launch behind the missile boat, curves over the sea-skimmer, banks past fuel tanks, and pulls up post-impact.',
+      },
+    ],
+  },
+  null,
+  2,
+);
+
+const ACTION_PRESET_CATALOG_FALLBACK: Record<string, SceneId> = {
+  NAVAL_MISSILE_STRIKE: 'TANKER_BLOCKADE_HALT',
+  CIWS_INTERCEPT: 'CIWS_SPIN_UP',
+  AIR_DOGFIGHT_PASS: 'DOGFIGHT_FLARES',
+  GROUND_TANK_DUEL: 'TANK_DUEL_DESERT',
+  AIR_TO_GROUND_STRIKE: 'SEAD_RADAR_LOCK',
+  HELI_RAID_DEPLOY: 'BLACKHAWK_FAST_ROPE',
+  ORBITAL_ASAT_INTERCEPT: 'ASAT_ORBIT_ALIGN',
+};
+
+function resolveActionPresetCatalogSceneId(actionPreset: string): SceneId {
+  return ACTION_PRESET_CATALOG_FALLBACK[actionPreset] ?? 'CIWS_SPIN_UP';
+}
+
+function resolveActiveBeatAtTime(
+  shotsList: ShotCue[],
+  t: number,
+  pacingId: PacingPresetId,
+): { index: number; shot: ShotCue | null; startTime: number } {
+  if (!shotsList.length) return { index: 0, shot: null, startTime: 0 };
+  let cursor = 0;
+  for (let i = 0; i < shotsList.length; i++) {
+    const dur = resolveShotDuration(shotsList[i], pacingId);
+    if (t < cursor + dur || i === shotsList.length - 1) {
+      return { index: i, shot: shotsList[i], startTime: cursor };
+    }
+    cursor += dur;
+  }
+  const lastIdx = shotsList.length - 1;
+  return { index: lastIdx, shot: shotsList[lastIdx], startTime: Math.max(0, cursor) };
+}
 
 interface ProductionTabProps {
   open: boolean;
@@ -467,6 +566,7 @@ export function ProductionTab({
   scenarioId,
 }: ProductionTabProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const dioramaCanvasRef = useRef<DioramaBeatCanvasHandle>(null);
   const timelineScrubberRef = useRef<BeatTimelineScrubberHandle>(null);
   const kargilToolbarRef = useRef<KargilDebugToolbarHandle>(null);
 
@@ -530,6 +630,10 @@ export function ProductionTab({
   }, []);
 
   const [shots, setShots] = useState<ShotCue[]>([]);
+  const [activeBeatCursor, setActiveBeatCursor] = useState<{ index: number; startTime: number }>({
+    index: 0,
+    startTime: 0,
+  });
   const [mode, setMode] = useState<'scene' | 'sequence'>('scene');
   const [playing, setPlaying] = useState(true);
   const [playbackSpeed, setPlaybackSpeed] = useState<KargilPlaybackSpeed>(1);
@@ -909,6 +1013,18 @@ export function ProductionTab({
     [mode, pacedShots, pacing, singleSceneDuration],
   );
 
+  const activeDioramaInfo = useMemo(() => {
+    if (mode !== 'sequence' || !pacedShots.length) return null;
+    const clampedIdx = Math.max(0, Math.min(pacedShots.length - 1, activeBeatCursor.index));
+    const shot = pacedShots[clampedIdx];
+    if (!shot?.actionPreset) return null;
+    return {
+      index: clampedIdx,
+      startTime: activeBeatCursor.startTime,
+      shot,
+    };
+  }, [mode, pacedShots, activeBeatCursor]);
+
   const allCatalogScenes = useMemo(() => {
     void catalogVersion;
     return getAllCatalogScenes();
@@ -1103,18 +1219,28 @@ export function ProductionTab({
     if (!canvas || !ctx) return;
     const t = timeRef.current;
     if (mode === 'sequence' && pacedShots.length) {
-      renderShotList(
-        ctx,
-        pacedShots,
-        t,
-        themesRef.current,
-        pacingRef.current,
-        voxStyleRef.current,
-        activeScenarioRef.current,
-        burnInCaptions,
-        eraRef.current,
-        aspectRatioRef.current,
+      const cur = resolveActiveBeatAtTime(pacedShots, t, pacingRef.current);
+      setActiveBeatCursor((prev) =>
+        prev.index === cur.index && Math.abs(prev.startTime - cur.startTime) < 0.001
+          ? prev
+          : { index: cur.index, startTime: cur.startTime },
       );
+      if (cur.shot?.actionPreset) {
+        dioramaCanvasRef.current?.renderAt(t, cur.shot, cur.index, cur.startTime);
+      } else {
+        renderShotList(
+          ctx,
+          pacedShots,
+          t,
+          themesRef.current,
+          pacingRef.current,
+          voxStyleRef.current,
+          activeScenarioRef.current,
+          burnInCaptions,
+          eraRef.current,
+          aspectRatioRef.current,
+        );
+      }
       syncPreviewVo(t);
     } else {
       renderProductionScene(ctx, sceneId, t, themesRef.current, {
@@ -1458,6 +1584,20 @@ export function ProductionTab({
               mapSpec?: MapSpec;
               newspaperSpec?: NewspaperSpec;
               chartSpec?: ChartSpec;
+              actionPreset?: string;
+              world?: { terrain?: string; backdrop?: string; fireMode?: boolean };
+              camoA?: string;
+              camoB?: string;
+              flagA?: string;
+              flagB?: string;
+              camera?: {
+                mode?: string;
+                pos?: [number, number, number];
+                target?: [number, number, number];
+                fov?: number;
+                keyframes?: CameraKeyframe[];
+              };
+              seed?: number;
             }>;
           };
 
@@ -1678,8 +1818,17 @@ export function ProductionTab({
                 ? sanitizeSceneSpecForEra(beat.sceneSpec, beatEra)
                 : beat.sceneSpec;
 
+            const rawActionPreset =
+              typeof beat.actionPreset === 'string'
+                ? beat.actionPreset.trim().toUpperCase().replace(/[\s-]+/g, '_')
+                : '';
+            const matchedActionEntry = rawActionPreset ? ACTION_REGISTRY[rawActionPreset] : undefined;
+            const resolvedInputSceneId =
+              beat.sceneId ??
+              (matchedActionEntry ? resolveActionPresetCatalogSceneId(matchedActionEntry.id) : undefined);
+
             const resolved = resolveOrComposeBeatScene({
-              sceneId: beat.sceneId,
+              sceneId: resolvedInputSceneId,
               narration: narrationText,
               sceneSpec: guardedBeatSpec,
               mapSpec: beat.mapSpec,
@@ -1749,6 +1898,18 @@ export function ProductionTab({
               newspaperSpec: autoNewspaperSpec,
               chartSpec: autoChartSpec,
               voText: narrationText,
+              ...(matchedActionEntry
+                ? {
+                    actionPreset: matchedActionEntry.id,
+                    world: beat.world,
+                    camoA: beat.camoA,
+                    camoB: beat.camoB,
+                    flagA: beat.flagA,
+                    flagB: beat.flagB,
+                    camera: beat.camera,
+                    seed: beat.seed,
+                  }
+                : {}),
             });
           }
 
@@ -1886,6 +2047,7 @@ export function ProductionTab({
       setMissingSceneIds(missingList);
       setValidationNotes(guardrailNotes);
       setShots(newShots);
+      setActiveBeatCursor({ index: 0, startTime: 0 });
       setMode('sequence');
       unlockPreviewSound(nextSilent);
       setPlaying(true);
@@ -1908,6 +2070,16 @@ export function ProductionTab({
   const handleLoadPastedScript = () => {
     lastAutoJsonRef.current = pastedScript.trim();
     loadTimelineFromText(pastedScript);
+  };
+  const handleLoadTridentDemo = () => {
+    lastAutoJsonRef.current = TRIDENT_3D_DEMO_JSON.trim();
+    setPastedScript(TRIDENT_3D_DEMO_JSON);
+    loadTimelineFromText(TRIDENT_3D_DEMO_JSON);
+  };
+  const handleLoadFpvSplineTest = () => {
+    lastAutoJsonRef.current = FPV_SPLINE_TEST_JSON.trim();
+    setPastedScript(FPV_SPLINE_TEST_JSON);
+    loadTimelineFromText(FPV_SPLINE_TEST_JSON);
   };
 
   // Live-update persistent preview when valid JSON manifest is edited/pasted (silent while mid-typing)
@@ -2591,9 +2763,19 @@ export function ProductionTab({
                     : 'aspect-[9/16] h-[22vh] min-h-[144px] max-h-[192px] w-auto shrink-0 rounded-xl border border-white/15 bg-black shadow-2xl lg:h-auto lg:max-h-[min(590px,calc(100vh-250px))] lg:w-auto lg:max-w-full'
                 }
               />
+              {activeDioramaInfo && (
+                <DioramaBeatCanvas
+                  ref={dioramaCanvasRef}
+                  beat={activeDioramaInfo.shot}
+                  beatIndex={activeDioramaInfo.index}
+                  beatStartTime={activeDioramaInfo.startTime}
+                  globalTimeRef={timeRef}
+                  className="absolute inset-0 z-10 h-full w-full overflow-hidden rounded-xl border border-amber-400/40 bg-[#071019]"
+                />
+              )}
               {showSafeZone && (
                 <div
-                  className="pointer-events-none absolute inset-0 overflow-hidden rounded-xl font-mono select-none"
+                  className="pointer-events-none absolute inset-0 z-20 overflow-hidden rounded-xl font-mono select-none"
                   aria-hidden="true"
                 >
                   {/* A/B Poll Safe Area (y = 0.28 .. 0.58) */}
@@ -2944,7 +3126,7 @@ export function ProductionTab({
                     className="h-24 w-full rounded-xl border border-white/15 bg-black/45 p-3 font-mono text-xs text-white placeholder:text-slate-400 outline-none focus:border-sky-400"
                   />
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={handleLoadPastedScript}
@@ -2952,6 +3134,24 @@ export function ProductionTab({
                       className="min-h-[44px] flex-1 rounded-xl bg-emerald-600 px-4 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
                     >
                       Load &amp; Preview Timeline
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleLoadTridentDemo}
+                      disabled={exporting}
+                      className="min-h-[44px] shrink-0 rounded-xl border border-amber-400/50 bg-amber-500/20 px-3.5 text-xs font-semibold text-amber-100 transition hover:bg-amber-500/30 disabled:opacity-40"
+                      title="Populate 3-beat 3D Trident Diorama demo JSON and preview timeline"
+                    >
+                      Load 3D Trident Demo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleLoadFpvSplineTest}
+                      disabled={exporting}
+                      className="min-h-[44px] shrink-0 rounded-xl border border-sky-400/50 bg-sky-500/20 px-3.5 text-xs font-semibold text-sky-100 transition hover:bg-sky-500/30 disabled:opacity-40"
+                      title="Populate 6s FPV drone_pass spline camera keyframe test beat"
+                    >
+                      Load FPV Spline Test
                     </button>
                   </div>
 

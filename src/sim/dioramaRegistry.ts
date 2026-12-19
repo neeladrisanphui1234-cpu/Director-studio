@@ -11,6 +11,8 @@ import {
   resolveCamoPalette,
   Vec3Tuple,
 } from './dioramaSeaAssets';
+import type { CameraKeyframe, CameraKeyframeEase } from './dioramaAutoFrame';
+export type { CameraKeyframe, CameraKeyframeEase };
 import {
   createCargoPlane,
   createCruiseMissile,
@@ -1374,13 +1376,15 @@ export type ActionCameraMode =
   | 'flyby'
   | 'topdown'
   | 'low_angle'
-  | 'manual';
+  | 'manual'
+  | 'spline';
 
 export interface ActionCameraSpec {
   mode: ActionCameraMode;
   pos?: Vec3Tuple;
   target?: Vec3Tuple;
   fov?: number;
+  keyframes?: CameraKeyframe[];
 }
 
 export interface ActionRegistryDefaults {
