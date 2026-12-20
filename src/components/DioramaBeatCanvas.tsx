@@ -4,6 +4,7 @@ import React, {
   useEffect,
   useImperativeHandle,
   useRef,
+  useState,
 } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
@@ -71,10 +72,28 @@ function detectSoftwareWebGL(renderer: THREE.WebGLRenderer): boolean {
   }
 }
 
-function resolveBeatToDioramaSpec(beat: ShotCue): DioramaActionBeatSpec {
-  const rawPreset = (beat.actionPreset ?? '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+export function resolveBeatActionPreset(beat: Pick<ShotCue, 'actionPreset' | 'sceneId'>) {
+  const normalize = (v?: string) => (v ?? '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+  const rawActionPreset = normalize(beat.actionPreset);
+  const rawSceneId = normalize(beat.sceneId);
+  const primaryId = rawActionPreset || rawSceneId;
+
+  const entryByAction = rawActionPreset ? ACTION_REGISTRY[rawActionPreset] : undefined;
+  const entryByScene = rawSceneId ? ACTION_REGISTRY[rawSceneId] : undefined;
+  const matched = entryByAction ?? entryByScene;
   const fallbackEntry = Object.values(ACTION_REGISTRY)[0];
-  const entry = ACTION_REGISTRY[rawPreset] ?? fallbackEntry;
+
+  return {
+    entry: matched ?? fallbackEntry,
+    missingPreset: matched ? null : primaryId || null,
+  };
+}
+
+function resolveBeatToDioramaSpec(beat: ShotCue): {
+  spec: DioramaActionBeatSpec;
+  missingPreset: string | null;
+} {
+  const { entry, missingPreset } = resolveBeatActionPreset(beat);
   const defs = entry.defaults;
 
   const terrainRaw = beat.world?.terrain;
@@ -144,20 +163,23 @@ function resolveBeatToDioramaSpec(beat: ShotCue): DioramaActionBeatSpec {
   };
 
   return {
-    actionPreset: entry.id as ActionPresetId,
-    duration: beat.durationSec ?? defs.duration,
-    world: {
-      terrain,
-      backdrop,
-      fireMode:
-        typeof beat.world?.fireMode === 'boolean' ? beat.world.fireMode : defs.world.fireMode,
+    spec: {
+      actionPreset: entry.id as ActionPresetId,
+      duration: beat.durationSec ?? defs.duration,
+      world: {
+        terrain,
+        backdrop,
+        fireMode:
+          typeof beat.world?.fireMode === 'boolean' ? beat.world.fireMode : defs.world.fireMode,
+      },
+      camera,
+      camoA,
+      camoB,
+      flagA: beat.flagA ?? defs.flagA,
+      flagB: beat.flagB ?? defs.flagB,
+      seed: typeof beat.seed === 'number' ? beat.seed : defs.seed,
     },
-    camera,
-    camoA,
-    camoB,
-    flagA: beat.flagA ?? defs.flagA,
-    flagB: beat.flagB ?? defs.flagB,
-    seed: typeof beat.seed === 'number' ? beat.seed : defs.seed,
+    missingPreset,
   };
 }
 
@@ -175,6 +197,7 @@ function makeBuildKey(beatIndex: number, beat: ShotCue): string {
     seed: beat.seed,
     mood: beat.mood ?? '',
     speed: clampDioramaSpeed(beat.speed),
+    sceneId: beat.sceneId ?? '',
     catalogAssetId: beat.catalogAssetId ?? '',
     catalogScale: beat.catalogScale ?? 1,
     styleLayer: beat.styleLayer ?? '',
@@ -186,6 +209,14 @@ function makeBuildKey(beatIndex: number, beat: ShotCue): string {
 export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeatCanvasProps>(
   ({ beat, beatIndex, beatStartTime, globalTimeRef, className }, ref) => {
     const mountRef = useRef<HTMLDivElement | null>(null);
+    const [missingPresetWarning, setMissingPresetWarning] = useState<string | null>(null);
+    const lastWarningRef = useRef<string | null>(null);
+
+    const setWarningSafe = useCallback((next: string | null) => {
+      if (lastWarningRef.current === next) return;
+      lastWarningRef.current = next;
+      setMissingPresetWarning(next);
+    }, []);
 
     const latestBeatRef = useRef(beat);
     latestBeatRef.current = beat;
@@ -413,6 +444,7 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
         });
 
         if (enhanced) {
+          setWarningSafe(null);
           scene.add(enhanced.root);
           enhanced.getFocusSphere(focusSphere);
           applyAtmosphere(
@@ -427,7 +459,8 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
           return;
         }
 
-        const spec = resolveBeatToDioramaSpec(targetBeat);
+        const { spec, missingPreset } = resolveBeatToDioramaSpec(targetBeat);
+        setWarningSafe(missingPreset);
         const ctrl = createDioramaActionScene(spec);
         if (styleLayer) {
           applyStyleLayerTint(ctrl.sceneRoot, styleLayer);
@@ -459,7 +492,12 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
         if (overrideIndex !== undefined) latestBeatIndexRef.current = overrideIndex;
         if (overrideStartTime !== undefined) latestBeatStartRef.current = overrideStartTime;
 
-        if (!beatToUse?.actionPreset && !beatToUse?.catalogAssetId && !beatToUse?.stageRunner) {
+        if (
+          !beatToUse?.actionPreset &&
+          !beatToUse?.sceneId &&
+          !beatToUse?.catalogAssetId &&
+          !beatToUse?.stageRunner
+        ) {
           return;
         }
 
@@ -530,11 +568,21 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
     }, [beat, beatIndex, beatStartTime, globalTimeRef]);
 
     return (
-      <div
-        ref={mountRef}
-        aria-label={`3D Diorama Preview: ${beat.catalogAssetId ?? beat.actionPreset ?? (beat.stageRunner ? 'Stage Runner' : '')}`}
-        className={className}
-      />
+      <div className={`relative ${className ?? ''}`}>
+        <div
+          ref={mountRef}
+          aria-label={`3D Diorama Preview: ${beat.catalogAssetId ?? beat.actionPreset ?? beat.sceneId ?? (beat.stageRunner ? 'Stage Runner' : '')}`}
+          className="h-full w-full"
+        />
+        {missingPresetWarning && (
+          <div
+            role="alert"
+            className="pointer-events-none absolute top-2 left-2 z-20 rounded border border-amber-400/70 bg-amber-950/90 px-2 py-1 font-mono text-[10px] font-semibold text-amber-200 shadow-lg"
+          >
+            ⚠ Preset not found: {missingPresetWarning} (fallback)
+          </div>
+        )}
+      </div>
     );
   },
 );

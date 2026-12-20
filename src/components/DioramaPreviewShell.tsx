@@ -106,7 +106,7 @@ import {
   WorldAtmospherePreset,
 } from '../sim/dioramaWorldAssets';
 import type { CapturedClip, ScenarioId } from '../sim/types';
-import { StageLabPanel } from './StageLabPanel';
+import { StageLabPanel, type StageLabExportPayload } from './StageLabPanel';
 
 export type PreviewShellTab = 'action' | 'sea' | 'air' | 'ground' | 'space' | 'world' | 'stage_lab';
 export type CameraSnapPreset = '3/4' | 'front' | 'side' | 'top' | 'low' | 'reset';
@@ -118,6 +118,7 @@ export interface DioramaPreviewShellProps {
   onClose?: () => void;
   onAddBeatToProduction?: (beat: ShotCue) => void;
   onSaveClipToVault?: (clip: CapturedClip) => void;
+  onSendSandboxToExport?: (payload: StageLabExportPayload) => void;
 }
 
 export interface DioramaPreviewShellHandle {
@@ -383,6 +384,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       onClose,
       onAddBeatToProduction,
       onSaveClipToVault,
+      onSendSandboxToExport,
     },
     ref,
   ) => {
@@ -2098,7 +2100,10 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
         <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#060d14] p-1.5 sm:p-2">
           {activeTab === 'stage_lab' && (
             <div className="relative h-full w-full overflow-hidden border border-slate-700/60 bg-[#0b1117]">
-              <StageLabPanel safeZoneVisible={safeZoneVisible} />
+              <StageLabPanel
+                safeZoneVisible={safeZoneVisible}
+                onSendToExport={onSendSandboxToExport}
+              />
             </div>
           )}
 

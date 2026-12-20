@@ -30,12 +30,22 @@ import {
   type SandboxItemTeam,
   type SandboxPlacementItem,
   TERRAIN_OPTIONS,
+  buildSandboxManifestJson,
   buildStageExportJson,
   cloneSandboxConfig,
   compileSandboxPlan,
+  computeHorizontalBoxRadius,
   evaluateSandboxCamera,
   getCatalogLabel,
+  parseUniversalStageInput,
+  relaxSandboxPositions,
 } from '../sim/dioramaBattleSandbox';
+import {
+  CAMO_PRESETS,
+  CAMO_PRESET_ORDER,
+  type CamoPresetId,
+  applyProceduralCamoToObject,
+} from '../sim/dioramaCamoTextures';
 import type { TerrainHeightKind } from '../sim/dioramaCollisionAndPhysics';
 import {
   type CampaignUnitState,
@@ -127,19 +137,28 @@ function disposeThreeObj(root: THREE.Object3D): void {
  *  - Mode 1: Asset Inspector (225 modular assets, 6 skins, Era + Domain filters, Blast Demo)
  *  - Mode 2: Battle Sandbox + Multi-Shot Cinematic Camera Cut Director + Stage JSON export
  */
+export interface StageLabExportPayload {
+  sandbox: SandboxConfig;
+  manifestJson: string;
+  stageSpecJson: string;
+  title: string;
+  durationSec: number;
+}
+
 export const StageLabPanel: React.FC<{
   onClose?: () => void;
   safeZoneVisible?: boolean;
-}> = ({ onClose, safeZoneVisible: externalSafeZone }) => {
+  onSendToExport?: (payload: StageLabExportPayload) => void;
+}> = ({ onClose, safeZoneVisible: externalSafeZone, onSendToExport }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const [localSafeZone, setLocalSafeZone] = useState<boolean>(false);
-  const showSafeZone = externalSafeZone || localSafeZone;
+  const showSafeZone = Boolean(externalSafeZone);
 
   const [mode, setMode] = useState<LabMode>('inspector');
   const [era, setEra] = useState<'all' | CatalogEra>('all');
   const [category, setCategory] = useState<'all' | CatalogCategory>('all');
   const [selectedId, setSelectedId] = useState<string>(CATALOG_ASSETS[0]?.id ?? '');
   const [styleId, setStyleId] = useState<DioramaStyleLayerId>('modern_tactical');
+  const [camoPreset, setCamoPreset] = useState<CamoPresetId>('olive_drab');
   const [blueCountry, setBlueCountry] = useState<string>('IN');
   const [redCountry, setRedCountry] = useState<string>('RU');
   const [monumentalAngle, setMonumentalAngle] = useState<boolean>(false);
@@ -163,6 +182,10 @@ export const StageLabPanel: React.FC<{
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle');
   const [battleOutcome, setBattleOutcome] = useState<string>('');
   const [showBuilder, setShowBuilder] = useState<boolean>(true);
+  const [pasteOpen, setPasteOpen] = useState<boolean>(false);
+  const [pasteText, setPasteText] = useState<string>('');
+  const [pasteFeedback, setPasteFeedback] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
+  const [lastPastedManifest, setLastPastedManifest] = useState<string | null>(null);
   const nextUidRef = useRef<number>(1);
 
   const eraCounts = useMemo(() => {
@@ -420,6 +443,11 @@ export const StageLabPanel: React.FC<{
             .filter((a) => a.handle.group.visible)
             .map((a) => a.handle.group),
         );
+        const preSubjects = cur.sandboxActors.map((a) => ({
+          x: a.handle.group.position.x,
+          y: a.handle.group.position.y,
+          z: a.handle.group.position.z,
+        }));
         const camFrame = evaluateSandboxCamera({
           plan,
           preset: st.cameraPreset,
@@ -429,6 +457,7 @@ export const StageLabPanel: React.FC<{
           targetPos,
           monumentalLowAngle: st.monumentalAngle,
           obstacles: preObstacles,
+          allSubjects: preSubjects,
         });
         const simT = camFrame.simTimeSec;
 
@@ -539,6 +568,11 @@ export const StageLabPanel: React.FC<{
             heroPos = { x: p.x, y: p.y, z: p.z };
           }
         }
+        const finalSubjects = cur.sandboxActors.map((a) => ({
+          x: a.handle.group.position.x,
+          y: a.handle.group.position.y,
+          z: a.handle.group.position.z,
+        }));
         const finalCam = evaluateSandboxCamera({
           plan,
           preset: st.cameraPreset,
@@ -548,18 +582,22 @@ export const StageLabPanel: React.FC<{
           targetPos,
           monumentalLowAngle: st.monumentalAngle,
           obstacles,
+          allSubjects: finalSubjects,
         });
 
         cur.runner.step(simT);
         for (let i = 0; i < cur.sandboxActors.length; i++) {
           const actor = cur.sandboxActors[i];
-          if (!actor.isDestructibleProp) {
+          if (actor.item.team !== 'prop') {
             actor.ring.visible = actor.handle.group.visible;
             actor.ring.position.set(
               actor.handle.group.position.x,
               Math.max(0.025, actor.handle.group.position.y > 0.5 ? 0.025 : actor.handle.group.position.y + 0.025),
               actor.handle.group.position.z,
             );
+          } else {
+            // Static obstacles: zero flags, zero poles, zero rings/health bars
+            actor.ring.visible = false;
           }
         }
 
@@ -672,7 +710,8 @@ export const StageLabPanel: React.FC<{
       const actors: SandboxUnitActor[] = [];
       const destructionRigs: Array<{ rig: UnitDestructionRig; hitSec: number }> = [];
 
-      // Instantiate actors first so we can sample REAL world-space weapon hardpoints & backblast anchors
+      // Instantiate actors first so we can measure REAL Box3 radii, apply camo, and sample hardpoints
+      const rawRadii: Array<{ id: string; team: SandboxItemTeam; x: number; z: number; radius: number }> = [];
       for (const item of sandbox.items) {
         const handle = createCatalogAsset(item.catalogId);
         const kind = combatClassToCampaignKind(item.catalogId);
@@ -681,6 +720,12 @@ export const StageLabPanel: React.FC<{
         handle.group.position.set(item.x, baseY, item.z);
         handle.group.rotation.y = item.yawRad ?? (item.team === 'red' ? Math.PI : 0);
         handle.update(0);
+        applyProceduralCamoToObject({
+          group: handle.group,
+          presetId: camoPreset,
+          catalogId: handle.id,
+          category: handle.category,
+        });
         applyUniversalFlagDecals({
           group: handle.group,
           catalogId: handle.id,
@@ -689,6 +734,9 @@ export const StageLabPanel: React.FC<{
           side: item.team === 'red' ? 'red' : 'blue',
         });
 
+        const hRadius = computeHorizontalBoxRadius(handle.group, 0.75);
+        rawRadii.push({ id: item.id, team: item.team, x: item.x, z: item.z, radius: hRadius });
+
         const ringColor =
           item.team === 'blue' ? 0x38bdf8 : item.team === 'red' ? 0xef4444 : 0xf59e0b;
         const ringGeo = new THREE.RingGeometry(1.18, 1.44, 24);
@@ -696,7 +744,7 @@ export const StageLabPanel: React.FC<{
         const ringMat = new THREE.MeshBasicMaterial({
           color: ringColor,
           transparent: true,
-          opacity: item.team === 'prop' ? 0.35 : 0.72,
+          opacity: item.team === 'prop' ? 0.0 : 0.65,
           side: THREE.DoubleSide,
           polygonOffset: true,
           polygonOffsetFactor: -2,
@@ -704,6 +752,7 @@ export const StageLabPanel: React.FC<{
         });
         const ring = new THREE.Mesh(ringGeo, ringMat);
         ring.position.set(item.x, 0.025, item.z);
+        ring.visible = item.team !== 'prop';
         ring.userData.excludeFromBounds = true;
 
         const isDestructibleProp = plan.destructibleProp?.id === item.id;
@@ -717,6 +766,20 @@ export const StageLabPanel: React.FC<{
           baseYaw: item.yawRad ?? (item.team === 'red' ? Math.PI : 0),
           isDestructibleProp,
         });
+      }
+
+      // Deterministic 6-pass Box3 overlap relaxation into clear tactical lanes
+      // (Blue x <= -6, Center obstacles x in [-1.2, +1.2], Red x >= +6)
+      const relaxed = relaxSandboxPositions(rawRadii, sandbox.seed, 6);
+      for (const rel of relaxed) {
+        const actor = actors.find((a) => a.item.id === rel.id);
+        if (!actor) continue;
+        actor.baseX = rel.x;
+        actor.baseZ = rel.z;
+        actor.handle.group.position.x = rel.x;
+        actor.handle.group.position.z = rel.z;
+        actor.ring.position.x = rel.x;
+        actor.ring.position.z = rel.z;
       }
 
       // Bind live world-space weapon hardpoint & rear backblast anchor from primary attacker mesh
@@ -835,6 +898,12 @@ export const StageLabPanel: React.FC<{
     if (blastDemo) {
       const hasHandle = createCatalogAsset('v50:hardened_aircraft_shelter');
       hasHandle.group.position.set(0, 0, -2.5);
+      applyProceduralCamoToObject({
+        group: hasHandle.group,
+        presetId: camoPreset,
+        catalogId: hasHandle.id,
+        category: hasHandle.category,
+      });
       applyUniversalFlagDecals({
         group: hasHandle.group,
         catalogId: hasHandle.id,
@@ -845,6 +914,12 @@ export const StageLabPanel: React.FC<{
       const telHandle = createCatalogAsset('v48:s400_erector_tel');
       telHandle.group.position.set(-3.6, 0, 1.5);
       telHandle.update(0);
+      applyProceduralCamoToObject({
+        group: telHandle.group,
+        presetId: camoPreset,
+        catalogId: telHandle.id,
+        category: telHandle.category,
+      });
       applyUniversalFlagDecals({
         group: telHandle.group,
         catalogId: telHandle.id,
@@ -915,6 +990,12 @@ export const StageLabPanel: React.FC<{
     const handle = createCatalogAsset(selectedId);
     handle.group.position.set(0, 0, 0);
     handle.update(0);
+    applyProceduralCamoToObject({
+      group: handle.group,
+      presetId: camoPreset,
+      catalogId: handle.id,
+      category: handle.category,
+    });
     applyUniversalFlagDecals({
       group: handle.group,
       catalogId: handle.id,
@@ -942,7 +1023,7 @@ export const StageLabPanel: React.FC<{
     );
     cur.controls.target.copy(center);
     cur.controls.update();
-  }, [mode, selectedId, blastDemo, monumentalAngle, styleId, blueCountry, redCountry, sandbox, sandboxPlan]);
+  }, [mode, selectedId, blastDemo, monumentalAngle, styleId, camoPreset, blueCountry, redCountry, sandbox, sandboxPlan]);
 
   // Sandbox placement helpers
   const placeAssetAt = (x: number, z: number) => {
@@ -1061,27 +1142,41 @@ export const StageLabPanel: React.FC<{
         <div className="flex flex-wrap items-center gap-1.5">
           {mode === 'sandbox' ? (
             <>
+              {STARTER_BATTLES.map((battle, idx) => {
+                const isActive = sandbox.id === battle.id;
+                return (
+                  <button
+                    key={battle.id}
+                    type="button"
+                    onClick={() => {
+                      setLastPastedManifest(null);
+                      loadStarter(idx);
+                    }}
+                    className={`text-[11px] font-medium px-2 py-1 rounded border transition ${
+                      isActive
+                        ? idx % 2 === 0
+                          ? 'bg-emerald-600/30 text-emerald-200 border-emerald-500/60'
+                          : 'bg-amber-600/30 text-amber-200 border-amber-500/60'
+                        : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                    }`}
+                  >
+                    {battle.title}
+                  </button>
+                );
+              })}
               <button
                 type="button"
-                onClick={() => loadStarter(0)}
-                className={`text-[11px] font-medium px-2 py-1 rounded border transition ${
-                  sandbox.id === STARTER_BATTLES[0].id
-                    ? 'bg-emerald-600/30 text-emerald-200 border-emerald-500/60'
-                    : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                onClick={() => {
+                  setPasteOpen((v) => !v);
+                  setPasteFeedback(null);
+                }}
+                className={`text-[11px] font-semibold px-2 py-1 rounded border transition ${
+                  pasteOpen
+                    ? 'bg-violet-600 text-white border-violet-400'
+                    : 'bg-slate-800 text-violet-200 border-violet-500/40 hover:bg-slate-700'
                 }`}
               >
-                Tank vs Bunker
-              </button>
-              <button
-                type="button"
-                onClick={() => loadStarter(1)}
-                className={`text-[11px] font-medium px-2 py-1 rounded border transition ${
-                  sandbox.id === STARTER_BATTLES[1].id
-                    ? 'bg-amber-600/30 text-amber-200 border-amber-500/60'
-                    : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
-                }`}
-              >
-                AI Data-Center Raid
+                Paste &amp; Run JSON
               </button>
               <button
                 type="button"
@@ -1107,6 +1202,30 @@ export const StageLabPanel: React.FC<{
                     ? 'Copy Failed'
                     : 'Copy Stage JSON'}
               </button>
+              {onSendToExport && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const stageSpecJson = buildStageExportJson(
+                      sandbox,
+                      sandboxPlan,
+                      sceneRef.current?.runner ?? null,
+                    );
+                    const manifestJson =
+                      lastPastedManifest ?? buildSandboxManifestJson(sandbox, sandboxPlan);
+                    onSendToExport({
+                      sandbox,
+                      manifestJson,
+                      stageSpecJson,
+                      title: sandbox.title,
+                      durationSec: sandbox.durationSec,
+                    });
+                  }}
+                  className="text-[11px] font-semibold px-2.5 py-1 rounded border bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400 transition"
+                >
+                  Export 9:16 MP4
+                </button>
+              )}
             </>
           ) : (
             <button
@@ -1121,18 +1240,6 @@ export const StageLabPanel: React.FC<{
               {blastDemo ? '■ Exit Blast Demo' : '▶ Test Blast Demo'}
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setLocalSafeZone((v) => !v)}
-            className={`text-[11px] font-semibold px-2 py-1 rounded border transition ${
-              showSafeZone
-                ? 'bg-rose-950/75 text-rose-200 border-rose-400/80'
-                : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
-            }`}
-            title="Toggle YouTube Shorts Safe Zone overlay (top 10%, bottom 22%, right 14%)"
-          >
-            Safe Zone
-          </button>
           {onClose && (
             <button
               type="button"
@@ -1144,6 +1251,98 @@ export const StageLabPanel: React.FC<{
           )}
         </div>
       </div>
+
+      {/* Universal Paste & Run JSON Drawer (StageSpec v1.0 / SandboxConfig / Manifest beats) */}
+      {mode === 'sandbox' && pasteOpen && (
+        <div className="flex flex-col gap-2 px-3 py-2 border-b border-violet-500/30 bg-slate-950/95 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-violet-200">
+              Universal JSON Input — StageSpec v1.0 (units/props), SandboxConfig (items), or Manifest (beats)
+            </span>
+            <button
+              type="button"
+              onClick={() => setPasteOpen(false)}
+              className="text-[11px] text-slate-400 hover:text-white"
+            >
+              Close
+            </button>
+          </div>
+          <textarea
+            value={pasteText}
+            onChange={(e) => setPasteText(e.target.value)}
+            rows={5}
+            placeholder='Paste JSON here ({ "version": "1.0", "units": [...] }, { "items": [...] }, or { "beats": [...] })'
+            className="w-full rounded border border-slate-700 bg-black/70 p-2 font-mono text-[11px] text-slate-100 outline-none focus:border-violet-400"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const res = parseUniversalStageInput(pasteText);
+                  if (!res.ok) {
+                    setPasteFeedback({ kind: 'err', msg: res.error });
+                    return;
+                  }
+                  setSandbox(res.sandbox);
+                  setStyleId(res.sandbox.styleLayer);
+                  if (res.kind === 'manifest') {
+                    setLastPastedManifest(JSON.stringify(res.raw, null, 2));
+                  } else {
+                    setLastPastedManifest(null);
+                  }
+                  localTRef.current = 0;
+                  setScrubSec(0);
+                  setPlaying(true);
+                  setPasteFeedback({
+                    kind: 'ok',
+                    msg: res.notes.join(' ') || `Loaded ${res.kind}.`,
+                  });
+                }}
+                className="px-3 py-1 rounded bg-violet-600 hover:bg-violet-500 text-white font-semibold"
+              >
+                Run in Sandbox
+              </button>
+              {onSendToExport && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const res = parseUniversalStageInput(pasteText);
+                    if (!res.ok) {
+                      setPasteFeedback({ kind: 'err', msg: res.error });
+                      return;
+                    }
+                    const compiled = compileSandboxPlan(res.sandbox);
+                    const manifestJson =
+                      res.kind === 'manifest'
+                        ? JSON.stringify(res.raw, null, 2)
+                        : buildSandboxManifestJson(res.sandbox, compiled);
+                    onSendToExport({
+                      sandbox: res.sandbox,
+                      manifestJson,
+                      stageSpecJson: buildStageExportJson(res.sandbox, compiled, null),
+                      title: res.title,
+                      durationSec: res.sandbox.durationSec,
+                    });
+                  }}
+                  className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                >
+                  Parse &amp; Export MP4
+                </button>
+              )}
+            </div>
+            {pasteFeedback && (
+              <span
+                className={`text-[11px] font-medium ${
+                  pasteFeedback.kind === 'ok' ? 'text-emerald-300' : 'text-rose-300'
+                }`}
+              >
+                {pasteFeedback.msg}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Era Filter Bar (shared across Inspector & Sandbox asset picker) */}
       {(mode === 'sandbox' ? showBuilder : !blastDemo) && (
@@ -1184,6 +1383,19 @@ export const StageLabPanel: React.FC<{
             {STYLE_IDS.map((id) => (
               <option key={id} value={id}>
                 Skin: {DIORAMA_STYLE_LAYERS[id].label}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={camoPreset}
+            onChange={(e) => setCamoPreset(e.target.value as CamoPresetId)}
+            className="bg-slate-950 border border-emerald-700/70 rounded px-2 py-1 text-emerald-200"
+            title="Procedural Camo & Micro-Detail Texture"
+          >
+            {CAMO_PRESET_ORDER.map((id) => (
+              <option key={id} value={id}>
+                Camo: {CAMO_PRESETS[id].label}
               </option>
             ))}
           </select>
@@ -1292,6 +1504,19 @@ export const StageLabPanel: React.FC<{
               {STYLE_IDS.map((id) => (
                 <option key={id} value={id}>
                   Skin: {DIORAMA_STYLE_LAYERS[id].label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={camoPreset}
+              onChange={(e) => setCamoPreset(e.target.value as CamoPresetId)}
+              className="bg-slate-950 border border-emerald-700/70 rounded px-2 py-1 text-emerald-200"
+              title="Procedural Camo & Micro-Detail Texture"
+            >
+              {CAMO_PRESET_ORDER.map((id) => (
+                <option key={id} value={id}>
+                  Camo: {CAMO_PRESETS[id].label}
                 </option>
               ))}
             </select>

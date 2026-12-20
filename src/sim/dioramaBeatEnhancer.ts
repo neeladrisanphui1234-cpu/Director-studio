@@ -20,6 +20,10 @@ import {
   type DioramaStyleLayerId,
 } from './dioramaEraPacks';
 import {
+  applyProceduralCamoToObject,
+  resolveDefaultCamoForStyle,
+} from './dioramaCamoTextures';
+import {
   createStageRunner,
   type StageRunnerConfig,
   type StageRunnerHandle,
@@ -182,6 +186,12 @@ export function createEnhancedBeatScene(
     handle.group.position.y += groundedY - bounds.min.y;
   }
 
+  applyProceduralCamoToObject({
+    group: handle.group,
+    presetId: resolveDefaultCamoForStyle(styleLayer?.id ?? 'modern_tactical'),
+    catalogId: handle.id,
+    category: handle.category,
+  });
   applyStyleLayerTint(handle.group, styleLayer);
 
   const fullBox = new THREE.Box3().setFromObject(root);

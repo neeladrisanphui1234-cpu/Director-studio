@@ -7,6 +7,7 @@
 
 import * as THREE from 'three';
 import type { Vec3 } from './dioramaCollisionAndPhysics';
+import { makeCelToonMaterial } from './dioramaMotionRig';
 
 export type TacticalHelmetKind =
   | 'ops_core'
@@ -69,7 +70,7 @@ export function createBlackSilSoldier(options?: {
     role?: 'uniform' | 'gear' | 'accent' | 'band',
   ) => {
     const geo = new THREE.BoxGeometry(w, h, d);
-    const mat = new THREE.MeshToonMaterial({ color });
+    const mat = makeCelToonMaterial(color);
     const m = new THREE.Mesh(geo, mat);
     if (role) m.userData.soldierPart = role;
     const eGeo = new THREE.EdgesGeometry(geo, 22);
@@ -265,13 +266,13 @@ export function createBlackSilSoldier(options?: {
     // Flared RPG warhead cone + rear exhaust bell
     const headConeGeo = new THREE.ConeGeometry(0.11, 0.3, 6);
     headConeGeo.rotateZ(-Math.PI / 2);
-    const headMat = new THREE.MeshToonMaterial({ color: 0x5d6b4e });
+    const headMat = makeCelToonMaterial(0x5d6b4e);
     const warhead = new THREE.Mesh(headConeGeo, headMat);
     warhead.position.set(wLen * 0.72 + 0.12, 0, 0);
     weaponPivot.add(warhead);
     const bellGeo = new THREE.CylinderGeometry(0.06, 0.1, 0.18, 6);
     bellGeo.rotateZ(Math.PI / 2);
-    const bell = new THREE.Mesh(bellGeo, new THREE.MeshToonMaterial({ color: 0x334155 }));
+    const bell = new THREE.Mesh(bellGeo, makeCelToonMaterial(0x334155));
     bell.position.set(-0.36, 0, 0);
     weaponPivot.add(bell);
     disposables.push(headConeGeo, headMat, bellGeo);

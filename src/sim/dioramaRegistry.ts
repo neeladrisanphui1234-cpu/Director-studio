@@ -1845,7 +1845,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 4.5,
       world: { terrain: 'ocean', backdrop: 'open_sea', fireMode: false },
-      camera: { mode: 'auto', fov: 36 },
+      camera: { mode: 'low_angle', fov: 38 },
       camoA: 'night_stealth',
       camoB: 'naval_slate',
       flagA: DEFAULT_IFF_FLAG_A,
@@ -1896,7 +1896,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 4.5,
       world: { terrain: 'muddy_plains', backdrop: 'mountain_range', fireMode: false },
-      camera: { mode: 'auto', fov: 36 },
+      camera: { mode: 'flyby', fov: 40 },
       camoA: 'night_stealth',
       camoB: 'olive_drab',
       flagA: DEFAULT_IFF_FLAG_A,
@@ -1930,7 +1930,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 4.8,
       world: { terrain: 'muddy_plains', backdrop: 'mountain_range', fireMode: false },
-      camera: { mode: 'auto', fov: 38 },
+      camera: { mode: 'chase', fov: 42 },
       camoA: 'night_stealth',
       camoB: 'urban_grey',
       flagA: DEFAULT_IFF_FLAG_A,
@@ -1964,7 +1964,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 4.8,
       world: { terrain: 'desert_dunes', backdrop: 'mountain_range', fireMode: false },
-      camera: { mode: 'auto', fov: 38 },
+      camera: { mode: 'flyby', fov: 42 },
       camoA: 'desert_tan',
       camoB: 'night_stealth',
       flagA: DEFAULT_IFF_FLAG_A,
@@ -1998,7 +1998,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 4.6,
       world: { terrain: 'muddy_plains', backdrop: 'city_blocks', fireMode: false },
-      camera: { mode: 'auto', fov: 38 },
+      camera: { mode: 'chase', fov: 40 },
       camoA: 'olive_drab',
       camoB: 'night_stealth',
       flagA: DEFAULT_IFF_FLAG_A,
@@ -2083,7 +2083,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 4.8,
       world: { terrain: 'ocean', backdrop: 'open_sea', fireMode: false },
-      camera: { mode: 'auto', fov: 38 },
+      camera: { mode: 'low_angle', fov: 38 },
       camoA: 'naval_slate',
       camoB: 'night_stealth',
       flagA: DEFAULT_IFF_FLAG_A,
@@ -2134,7 +2134,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 4.8,
       world: { terrain: 'runway_tarmac', backdrop: 'city_blocks', fireMode: false },
-      camera: { mode: 'auto', fov: 38 },
+      camera: { mode: 'topdown', fov: 44 },
       camoA: 'naval_slate',
       camoB: 'urban_grey',
       flagA: DEFAULT_IFF_FLAG_A,
@@ -2151,7 +2151,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 4.8,
       world: { terrain: 'muddy_plains', backdrop: 'mountain_range', fireMode: false },
-      camera: { mode: 'auto', fov: 38 },
+      camera: { mode: 'flyby', fov: 42 },
       camoA: 'olive_drab',
       camoB: 'desert_tan',
       flagA: DEFAULT_IFF_FLAG_A,
@@ -2253,7 +2253,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 5.0,
       world: { terrain: 'desert_dunes', backdrop: 'mountain_range', fireMode: false },
-      camera: { mode: 'auto', fov: 42 },
+      camera: { mode: 'low_angle', fov: 40 },
       camoA: 'desert_tan',
       camoB: 'olive_drab',
       flagA: DEFAULT_IFF_FLAG_A,
@@ -2270,7 +2270,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 6.0,
       world: { terrain: 'runway_tarmac', backdrop: 'open_sea', fireMode: false },
-      camera: { mode: 'orbit', fov: 42 },
+      camera: { mode: 'flyby', fov: 44 },
       camoA: 'naval_slate',
       camoB: 'night_stealth',
       flagA: DEFAULT_IFF_FLAG_A,
@@ -2304,7 +2304,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 5.2,
       world: { terrain: 'runway_tarmac', backdrop: 'city_blocks', fireMode: false },
-      camera: { mode: 'auto', fov: 40 },
+      camera: { mode: 'topdown', fov: 44 },
       camoA: 'night_stealth',
       camoB: 'urban_grey',
       flagA: DEFAULT_IFF_FLAG_A,
@@ -2321,7 +2321,7 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
     defaults: {
       duration: 5.0,
       world: { terrain: 'runway_tarmac', backdrop: 'city_blocks', fireMode: false },
-      camera: { mode: 'auto', fov: 42 },
+      camera: { mode: 'chase', fov: 42 },
       camoA: 'naval_slate',
       camoB: 'night_stealth',
       flagA: DEFAULT_IFF_FLAG_A,

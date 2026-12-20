@@ -7,6 +7,7 @@
  */
 
 import * as THREE from 'three';
+import { makeCelToonMaterial } from './dioramaMotionRig';
 import {
   type TerrainHeightKind,
   type Vec3,
@@ -74,7 +75,7 @@ export function createBreakableStructure(params: {
     const h = 0.22 + h2 * Math.min(0.75, size.y * 0.35);
     const d = 0.28 + h3 * Math.min(0.85, size.z * 0.35);
     const geo = new THREE.BoxGeometry(w, h, d);
-    const mat = new THREE.MeshToonMaterial({ color: i % 3 === 0 ? 0x2a2f36 : colorHex });
+    const mat = makeCelToonMaterial(i % 3 === 0 ? 0x2a2f36 : colorHex);
     const mesh = new THREE.Mesh(geo, mat);
     const edgeGeo = new THREE.EdgesGeometry(geo, 22);
     const edgeMat = new THREE.LineBasicMaterial({ color: inkHex });

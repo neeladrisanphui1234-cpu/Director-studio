@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { makeCelToonMaterial } from './dioramaMotionRig';
 import type {
   ActionBeatBuildContext,
   ActionBeatRuntime,
@@ -66,12 +67,12 @@ export function buildHqWarRoomBriefingBeat(ctx: ActionBeatBuildContext): ActionB
   // Rear cutaway backdrop pillars so the room reads like a subterranean HQ
   const backWall = new THREE.Mesh(
     new THREE.BoxGeometry(13.5, 5.2, 0.45),
-    new THREE.MeshToonMaterial({ color: 0x1a2530 }),
+    makeCelToonMaterial(0x1a2530),
   );
   backWall.position.set(0, 2.6, -4.55);
   ctx.addObject(backWall);
 
-  const pillarMat = new THREE.MeshToonMaterial({ color: 0x263442 });
+  const pillarMat = makeCelToonMaterial(0x263442);
   for (const px of [-5.2, -1.7, 1.7, 5.2]) {
     const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.48, 5.2, 0.56), pillarMat);
     pillar.position.set(px, 2.6, -4.2);

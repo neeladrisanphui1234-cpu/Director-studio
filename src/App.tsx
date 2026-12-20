@@ -1823,6 +1823,11 @@ export default function App() {
                 handleAddClipToVault(clip);
                 setVaultOpen(true);
               }}
+              onSendSandboxToExport={(payload) => {
+                setInitialManifestText(payload.manifestJson);
+                setDioramaShellTab(null);
+                setProductionOpen(true);
+              }}
             />
           </ErrorBoundary>
         </div>

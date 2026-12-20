@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { DIORAMA_INK_HEX } from './dioramaSeaAssets';
+import { makeCelToonMaterial } from './dioramaMotionRig';
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
@@ -21,8 +22,7 @@ function addInkEdges(mesh: THREE.Mesh, thresholdDeg = 22): void {
 }
 
 function makeToon(colorHex: number, emissiveHex = 0x000000, emissiveIntensity = 0): THREE.MeshToonMaterial {
-  return new THREE.MeshToonMaterial({
-    color: colorHex,
+  return makeCelToonMaterial(colorHex, {
     emissive: emissiveHex,
     emissiveIntensity,
   });
@@ -260,8 +260,7 @@ export function createWarRoomTable(): WarRoomTableHandle {
   // Recessed tactical map deck with crisp polygonOffset grid
   const mapDeck = new THREE.Mesh(
     new THREE.BoxGeometry(6.35, 0.06, 3.78),
-    new THREE.MeshToonMaterial({
-      color: 0x0b1f30,
+    makeCelToonMaterial(0x0b1f30, {
       emissive: 0x092438,
       emissiveIntensity: 0.55,
       polygonOffset: true,

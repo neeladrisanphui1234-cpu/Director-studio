@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import type { TerrainHeightKind, Vec3 } from './dioramaCollisionAndPhysics';
 import { sampleGroundHeight } from './dioramaCollisionAndPhysics';
 import type { DioramaStyleLayerId } from './dioramaEraPacks';
@@ -120,7 +121,7 @@ export const CAMERA_PRESET_OPTIONS: ReadonlyArray<{ id: CameraShotPreset; label:
   { id: 'free', label: 'Free Orbit' },
 ];
 
-/** Two instant one-click starter battles using polished catalog assets. */
+/** Two instant one-click starter battles with clean tactical zones & open center firing lane. */
 export const STARTER_BATTLES: readonly SandboxConfig[] = [
   {
     id: 'tank_vs_bunker',
@@ -133,14 +134,14 @@ export const STARTER_BATTLES: readonly SandboxConfig[] = [
     seed: 1944,
     items: [
       { id: 'blue_sherman_1', catalogId: 'v44:ww2_sherman_silhouette', team: 'blue', x: -7.5, z: 0.0, yawRad: 0 },
-      { id: 'blue_halftrack_1', catalogId: 'v44:ww2_halftrack_scout', team: 'blue', x: -9.5, z: 3.4, yawRad: 0 },
-      { id: 'blue_arv_1', catalogId: 'v48:armored_recovery_vehicle', team: 'blue', x: -9.2, z: -3.2, yawRad: 0 },
-      { id: 'red_flak_1', catalogId: 'v44:ww2_flak_88_emplacement', team: 'red', x: 7.8, z: -2.4, yawRad: Math.PI },
-      { id: 'red_tobruk_1', catalogId: 'v44:ww2_tobruk_mg_pit', team: 'red', x: 7.2, z: 2.8, yawRad: Math.PI },
-      { id: 'prop_casemate', catalogId: 'v44:ww2_regelbau_612_casemate', team: 'prop', x: 4.2, z: 0.0, yawRad: Math.PI },
-      { id: 'prop_teeth_1', catalogId: 'v44:ww2_dragons_teeth_row', team: 'prop', x: 0.6, z: -3.0, yawRad: Math.PI / 2 },
-      { id: 'prop_hedgehog_1', catalogId: 'v43:anti_tank_hedgehog', team: 'prop', x: 0.8, z: 2.6, yawRad: 0.25 },
-      { id: 'prop_crater_1', catalogId: 'v47:mud_crater_berm', team: 'prop', x: -2.6, z: -2.8, yawRad: 0 },
+      { id: 'blue_halftrack_1', catalogId: 'v44:ww2_halftrack_scout', team: 'blue', x: -10.5, z: 5.2, yawRad: 0 },
+      { id: 'blue_arv_1', catalogId: 'v48:armored_recovery_vehicle', team: 'blue', x: -10.5, z: -5.2, yawRad: 0 },
+      { id: 'red_flak_1', catalogId: 'v44:ww2_flak_88_emplacement', team: 'red', x: 8.8, z: -4.2, yawRad: Math.PI },
+      { id: 'red_tobruk_1', catalogId: 'v44:ww2_tobruk_mg_pit', team: 'red', x: 8.8, z: 4.2, yawRad: Math.PI },
+      { id: 'prop_casemate', catalogId: 'v44:ww2_regelbau_612_casemate', team: 'prop', x: 0.0, z: 0.0, yawRad: Math.PI },
+      { id: 'prop_teeth_1', catalogId: 'v44:ww2_dragons_teeth_row', team: 'prop', x: -0.4, z: -4.4, yawRad: Math.PI / 2 },
+      { id: 'prop_hedgehog_1', catalogId: 'v43:anti_tank_hedgehog', team: 'prop', x: 0.4, z: 4.4, yawRad: 0.25 },
+      { id: 'prop_crater_1', catalogId: 'v47:mud_crater_berm', team: 'prop', x: -1.0, z: 7.6, yawRad: 0 },
     ],
   },
   {
@@ -153,18 +154,142 @@ export const STARTER_BATTLES: readonly SandboxConfig[] = [
     durationSec: 7.0,
     seed: 2029,
     items: [
-      { id: 'blue_tel_1', catalogId: 'v48:s400_erector_tel', team: 'blue', x: -8.2, z: -0.4, yawRad: 0 },
-      { id: 'blue_walker_1', catalogId: 'v45:heavy_biped_walker', team: 'blue', x: -6.2, z: 3.0, yawRad: 0 },
-      { id: 'blue_ugv_1', catalogId: 'v45:ugv_swarm_carrier', team: 'blue', x: -6.4, z: -3.4, yawRad: 0 },
-      { id: 'red_pantsir_1', catalogId: 'v48:pantsir_spaag_truck', team: 'red', x: 7.6, z: 2.6, yawRad: Math.PI },
-      { id: 'red_laser_1', catalogId: 'v45:laser_ciws_dome', team: 'red', x: 7.4, z: -2.6, yawRad: Math.PI },
-      { id: 'prop_hvdc', catalogId: 'v52:hvdc_converter_hall', team: 'prop', x: 4.0, z: 0.0, yawRad: Math.PI },
-      { id: 'prop_chiller', catalogId: 'v52:liquid_cooling_chiller_bank', team: 'prop', x: 4.8, z: -4.2, yawRad: 0 },
-      { id: 'prop_megapack', catalogId: 'v52:battery_megapack_array', team: 'prop', x: 1.4, z: 3.8, yawRad: 0 },
-      { id: 'prop_gate', catalogId: 'v52:perimeter_blast_wall_gate', team: 'prop', x: 0.2, z: 0.0, yawRad: Math.PI / 2 },
+      { id: 'blue_tel_1', catalogId: 'v48:s400_erector_tel', team: 'blue', x: -9.5, z: 0.0, yawRad: 0 },
+      { id: 'blue_walker_1', catalogId: 'v45:heavy_biped_walker', team: 'blue', x: -7.2, z: 5.0, yawRad: 0 },
+      { id: 'blue_ugv_1', catalogId: 'v45:ugv_swarm_carrier', team: 'blue', x: -7.2, z: -5.0, yawRad: 0 },
+      { id: 'red_pantsir_1', catalogId: 'v48:pantsir_spaag_truck', team: 'red', x: 9.0, z: 4.2, yawRad: Math.PI },
+      { id: 'red_laser_1', catalogId: 'v45:laser_ciws_dome', team: 'red', x: 9.0, z: -4.2, yawRad: Math.PI },
+      { id: 'prop_hvdc', catalogId: 'v52:hvdc_converter_hall', team: 'prop', x: 0.4, z: -5.2, yawRad: Math.PI },
+      { id: 'prop_chiller', catalogId: 'v52:liquid_cooling_chiller_bank', team: 'prop', x: 0.8, z: 5.0, yawRad: 0 },
+      { id: 'prop_megapack', catalogId: 'v52:battery_megapack_array', team: 'prop', x: -0.6, z: 8.6, yawRad: 0 },
+      { id: 'prop_gate', catalogId: 'v52:perimeter_blast_wall_gate', team: 'prop', x: 0.0, z: 0.0, yawRad: Math.PI / 2 },
     ],
   },
 ];
+
+/** Deterministic hash in [0, 1) — zero Math.random(). */
+function detSeed01(seed: number): number {
+  const s = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+/** Measure horizontal XZ bounding radius `r` for any spawned unit/obstacle using THREE.Box3. */
+export function computeHorizontalBoxRadius(
+  obj: THREE.Object3D,
+  minRadius = 0.75,
+): number {
+  obj.updateMatrixWorld(true);
+  const box = new THREE.Box3();
+  const tmp = new THREE.Box3();
+  obj.traverse((child) => {
+    if (child.userData?.excludeFromBounds) return;
+    const mesh = child as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.geometry) return;
+    tmp.setFromObject(mesh);
+    if (!tmp.isEmpty()) box.union(tmp);
+  });
+  if (box.isEmpty()) return minRadius;
+  const size = box.getSize(new THREE.Vector3());
+  return Math.max(minRadius, 0.5 * Math.hypot(size.x, size.z));
+}
+
+export interface RelaxableBody {
+  id: string;
+  team: SandboxItemTeam;
+  x: number;
+  z: number;
+  radius: number;
+}
+
+/**
+ * Deterministic 6-pass Box3 overlap relaxation with strict tactical zone lanes:
+ *  - Blue Attacker: `x <= -6.0`
+ *  - Center Obstacle Line (`prop`): `x` kept in `[-1.2, +1.2]`
+ *  - Red Defender: `x >= +6.0`
+ * Overlap push thresholds:
+ *  - Vehicles/units: center distance >= `(rA + rB) * 1.45`
+ *  - Obstacles (prop-prop): center distance >= `(rA + rB) * 1.25`
+ * Pure `f(seed)` tie-breaking — zero `Math.random()`.
+ */
+export function relaxSandboxPositions(
+  bodies: readonly RelaxableBody[],
+  seed = 42,
+  passes = 6,
+): Array<{ id: string; x: number; z: number; radius: number }> {
+  const out = bodies.map((b) => {
+    let x = b.x;
+    if (b.team === 'blue') x = Math.min(-6.0, x);
+    else if (b.team === 'red') x = Math.max(6.0, x);
+    else x = Math.max(-1.2, Math.min(1.2, x));
+    return { ...b, x, z: b.z };
+  });
+
+  const clampZone = (item: RelaxableBody) => {
+    if (item.team === 'blue') {
+      item.x = Math.min(-6.0, Math.max(-22.0, item.x));
+    } else if (item.team === 'red') {
+      item.x = Math.max(6.0, Math.min(22.0, item.x));
+    } else {
+      item.x = Math.max(-1.2, Math.min(1.2, item.x));
+    }
+    item.z = Math.max(-16.0, Math.min(16.0, item.z));
+  };
+
+  for (let pass = 0; pass < passes; pass++) {
+    for (let i = 0; i < out.length; i++) {
+      for (let j = i + 1; j < out.length; j++) {
+        const a = out[i];
+        const b = out[j];
+        const bothProps = a.team === 'prop' && b.team === 'prop';
+        const factor = bothProps ? 1.25 : 1.45;
+        const minDist = (a.radius + b.radius) * factor;
+
+        let dx = b.x - a.x;
+        let dz = b.z - a.z;
+        let dist = Math.hypot(dx, dz);
+
+        if (dist < 1e-4) {
+          const ang = detSeed01(seed + i * 17.3 + j * 31.7 + pass * 5.1) * Math.PI * 2;
+          dx = Math.cos(ang);
+          dz = Math.sin(ang);
+          dist = 1.0;
+        }
+
+        if (dist < minDist) {
+          const overlap = minDist - dist;
+          const nx = dx / dist;
+          const nz = dz / dist;
+
+          // Push primarily along Z for same-zone pairs so tactical X lanes stay super clean
+          const sameZone = a.team === b.team;
+          if (sameZone && Math.abs(nz) < 0.35) {
+            const sign = nz >= 0 ? 1 : -1;
+            const zPush = overlap * 0.55;
+            a.z -= sign * zPush;
+            b.z += sign * zPush;
+            a.x -= nx * overlap * 0.25;
+            b.x += nx * overlap * 0.25;
+          } else {
+            a.x -= nx * overlap * 0.52;
+            a.z -= nz * overlap * 0.52;
+            b.x += nx * overlap * 0.52;
+            b.z += nz * overlap * 0.52;
+          }
+
+          clampZone(a);
+          clampZone(b);
+        }
+      }
+    }
+  }
+
+  return out.map((b) => ({
+    id: b.id,
+    x: Number(b.x.toFixed(2)),
+    z: Number(b.z.toFixed(2)),
+    radius: Number(b.radius.toFixed(2)),
+  }));
+}
 
 export function cloneSandboxConfig(cfg: SandboxConfig): SandboxConfig {
   return {
@@ -453,8 +578,9 @@ export function evaluateSandboxCamera(params: {
   targetPos: Vec3;
   monumentalLowAngle: boolean;
   obstacles?: readonly ObstacleBounds[];
+  allSubjects?: readonly Vec3[];
 }): SandboxCameraFrame {
-  const { plan, preset, localT, aspect, heroPos, targetPos, monumentalLowAngle, obstacles = [] } = params;
+  const { plan, preset, localT, aspect, heroPos, targetPos, monumentalLowAngle, obstacles = [], allSubjects } = params;
   const warp = evalHitStopSimTime(localT, plan.impactSec, plan.hitStopSec);
   const simT = warp.simTimeSec;
 
@@ -493,16 +619,24 @@ export function evaluateSandboxCamera(params: {
   });
 
   if (effectiveId === 'wide') {
+    const subjects: Vec3[] =
+      allSubjects && allSubjects.length >= 2
+        ? [
+            ...allSubjects,
+            heroPos,
+            targetPos,
+          ]
+        : [
+            { x: heroPos.x - 2.5, y: heroPos.y, z: heroPos.z - 2.5 },
+            { x: targetPos.x + 2.5, y: targetPos.y + 1.8, z: targetPos.z + 2.5 },
+          ];
     const base = computeDualSubjectShot({
-      subjects: [
-        { x: heroPos.x - 1.5, y: heroPos.y, z: heroPos.z - 2 },
-        { x: targetPos.x + 2.0, y: targetPos.y + 1.8, z: targetPos.z + 2 },
-      ],
+      subjects,
       aspect,
       fovDeg: 46,
-      azimuthRad: 0.42 - u * 0.22,
-      elevationRad: 0.44,
-      padding: 1.24,
+      azimuthRad: 0.24 - u * 0.14,
+      elevationRad: 0.46,
+      padding: 1.42,
       obstacles,
       minGroundY: 0.65,
       clearanceFactor: 1.45,
@@ -592,18 +726,22 @@ export function evaluateSandboxCamera(params: {
     );
   }
 
-  // Aftermath pullback rising wide over craters, smoke, and surviving forces
+  // Aftermath pullback rising wide over craters, smoke, and full expanded force footprint
   const rise = Math.max(0, Math.min(1, u));
+  const aftSubjects: Vec3[] =
+    allSubjects && allSubjects.length >= 2
+      ? [...allSubjects, heroPos, targetPos]
+      : [
+          { x: heroPos.x - 2.5, y: heroPos.y, z: heroPos.z - 3 },
+          { x: targetPos.x + 2.5, y: targetPos.y + 2.2, z: targetPos.z + 3 },
+        ];
   const base = computeDualSubjectShot({
-    subjects: [
-      { x: heroPos.x - 1.5, y: heroPos.y, z: heroPos.z - 2.5 },
-      { x: targetPos.x + 2.5, y: targetPos.y + 2.2, z: targetPos.z + 2.5 },
-    ],
+    subjects: aftSubjects,
     aspect,
     fovDeg: 48,
-    azimuthRad: 0.25 + rise * 0.42,
-    elevationRad: 0.42 + rise * 0.28,
-    padding: 1.28 + rise * 0.22,
+    azimuthRad: 0.22 + rise * 0.36,
+    elevationRad: 0.44 + rise * 0.24,
+    padding: 1.44 + rise * 0.2,
     obstacles,
     minGroundY: 0.65,
     clearanceFactor: 1.45,
@@ -641,4 +779,398 @@ export function buildStageExportJson(
 /** Quick helper to resolve display label for a catalog asset ID. */
 export function getCatalogLabel(catalogId: string): string {
   return CATALOG_ASSETS.find((a) => a.id === catalogId)?.label ?? catalogId;
+}
+
+const VALID_TERRAINS = new Set<TerrainHeightKind>([
+  'runway_tarmac',
+  'muddy_plains',
+  'desert_dunes',
+  'snow_ridges',
+  'ocean',
+  'orbital_earth',
+]);
+
+const VALID_STYLES = new Set<DioramaStyleLayerId>([
+  'modern_tactical',
+  'blood_dragon_neon',
+  'ww1_sepia_mud',
+  'ww2_newsreel_olive',
+  'scifi_orbital_cyan',
+  'ai_swarm_amber',
+]);
+
+function normalizeTerrain(raw: unknown): TerrainHeightKind {
+  const s = String(raw ?? '').trim().toLowerCase() as TerrainHeightKind;
+  if (VALID_TERRAINS.has(s)) return s;
+  if (s.includes('ocean') || s.includes('sea') || s.includes('strait')) return 'ocean';
+  if (s.includes('desert') || s.includes('dune') || s.includes('sand')) return 'desert_dunes';
+  if (s.includes('snow') || s.includes('arctic') || s.includes('ice')) return 'snow_ridges';
+  if (s.includes('orbit') || s.includes('space')) return 'orbital_earth';
+  if (s.includes('mud') || s.includes('plain') || s.includes('trench')) return 'muddy_plains';
+  return 'runway_tarmac';
+}
+
+function normalizeStyleLayer(raw: unknown): DioramaStyleLayerId {
+  const s = String(raw ?? '').trim().toLowerCase() as DioramaStyleLayerId;
+  if (VALID_STYLES.has(s)) return s;
+  if (s.includes('ww1')) return 'ww1_sepia_mud';
+  if (s.includes('ww2')) return 'ww2_newsreel_olive';
+  if (s.includes('scifi') || s.includes('orbital')) return 'scifi_orbital_cyan';
+  if (s.includes('ai') || s.includes('swarm') || s.includes('amber')) return 'ai_swarm_amber';
+  if (s.includes('neon') || s.includes('cyber')) return 'blood_dragon_neon';
+  return 'modern_tactical';
+}
+
+function normalizeDoctrine(raw: unknown, fallback: CommanderDoctrine): CommanderDoctrine {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'blitz_aggressive' || s.includes('blitz') || s.includes('aggress')) {
+    return 'blitz_aggressive';
+  }
+  if (s === 'attrition_artillery' || s.includes('attrit') || s.includes('artill')) {
+    return 'attrition_artillery';
+  }
+  return fallback;
+}
+
+function mapBeatPresetToFallbackCatalog(presetRaw: string): string {
+  const p = presetRaw.toUpperCase();
+  if (p.includes('NAVAL') || p.includes('SUB') || p.includes('CIWS') || p.includes('FLEET')) {
+    return 'v49:destroyer_arleigh_profile';
+  }
+  if (p.includes('AIR') || p.includes('DOGFIGHT') || p.includes('BOMBER') || p.includes('JET')) {
+    return 'v43:f35_stealth_fighter';
+  }
+  if (p.includes('ORBIT') || p.includes('ASAT')) {
+    return 'v45:orbital_kinetic_rod_sat';
+  }
+  if (p.includes('HELI')) {
+    return 'v43:attack_heli_gunship';
+  }
+  if (p.includes('TEL') || p.includes('MISSILE') || p.includes('SAM')) {
+    return 'v48:s400_erector_tel';
+  }
+  if (p.includes('DRONE') || p.includes('FPV')) {
+    return 'v45:ugv_swarm_carrier';
+  }
+  return 'v44:ww2_sherman_silhouette';
+}
+
+function finiteOr(v: unknown, fallback: number): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function stripJsonCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
+export type UniversalStageParseResult =
+  | {
+      ok: true;
+      kind: 'stage_spec';
+      sandbox: SandboxConfig;
+      title: string;
+      raw: Record<string, unknown>;
+      notes: string[];
+    }
+  | {
+      ok: true;
+      kind: 'sandbox_config';
+      sandbox: SandboxConfig;
+      title: string;
+      raw: Record<string, unknown>;
+      notes: string[];
+    }
+  | {
+      ok: true;
+      kind: 'manifest';
+      sandbox: SandboxConfig;
+      beats: Array<Record<string, unknown>>;
+      title: string;
+      raw: Record<string, unknown>;
+      notes: string[];
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+/**
+ * Universal "Paste & Run" JSON parser accepting:
+ *  1. `StageSpec` v1.0 (`version: '1.0'` or `units`/`props`, plus wrapped `{ stageSpec: {...} }`)
+ *  2. `SandboxConfig` (`items`)
+ *  3. Episode Manifest (`beats`)
+ * Never truncates arrays and never throws on malformed input.
+ */
+export function parseUniversalStageInput(rawText: string): UniversalStageParseResult {
+  const clean = stripJsonCodeFences(rawText);
+  if (!clean) {
+    return { ok: false, error: 'Paste StageSpec v1.0, SandboxConfig, or Manifest JSON first.' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(clean);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'Top-level JSON must be an object.' };
+  }
+
+  const root = parsed as Record<string, unknown>;
+  const notes: string[] = [];
+
+  // Unwrap `{ stageSpec: { ... } }` output produced by buildStageExportJson()
+  const candidate =
+    root.stageSpec && typeof root.stageSpec === 'object' && !Array.isArray(root.stageSpec)
+      ? (root.stageSpec as Record<string, unknown>)
+      : root;
+
+  // Format 1: Episode Manifest (`beats`)
+  if (Array.isArray(candidate.beats) && candidate.beats.length > 0) {
+    const beats = candidate.beats.filter(
+      (b): b is Record<string, unknown> => Boolean(b && typeof b === 'object' && !Array.isArray(b)),
+    );
+    if (beats.length === 0) {
+      return { ok: false, error: 'Manifest "beats" array contains no valid beat objects.' };
+    }
+    const title = String(candidate.title ?? 'Pasted Manifest');
+    const first = beats[0];
+    const world =
+      first.world && typeof first.world === 'object'
+        ? (first.world as Record<string, unknown>)
+        : {};
+    const terrain = normalizeTerrain(world.terrain ?? candidate.terrain);
+    const styleLayer = normalizeStyleLayer(first.styleLayer ?? candidate.styleLayer);
+    const firstPreset = String(
+      first.catalogAssetId ?? first.actionPreset ?? first.sceneId ?? 'GROUND_TANK_DUEL',
+    );
+    const totalDur = beats.reduce(
+      (acc, b) => acc + Math.max(0.5, finiteOr(b.durationSec, 4)),
+      0,
+    );
+    const synthItems: SandboxPlacementItem[] = [];
+    beats.forEach((b, idx) => {
+      const explicitCat = typeof b.catalogAssetId === 'string' && b.catalogAssetId.trim()
+        ? b.catalogAssetId.trim()
+        : mapBeatPresetToFallbackCatalog(String(b.actionPreset ?? b.sceneId ?? firstPreset));
+      const rowOffset = (idx - (beats.length - 1) / 2) * 3.2;
+      synthItems.push({
+        id: `beat_blue_${idx + 1}`,
+        catalogId: explicitCat,
+        team: 'blue',
+        x: -8.5 - (idx % 2) * 2.0,
+        z: Math.max(-10, Math.min(10, rowOffset)),
+        yawRad: 0,
+      });
+    });
+    synthItems.push({
+      id: 'manifest_red_target',
+      catalogId: 'v44:ww2_flak_88_emplacement',
+      team: 'red',
+      x: 8.8,
+      z: 0,
+      yawRad: Math.PI,
+    });
+    notes.push(`Loaded Manifest with ${beats.length} beat(s) (${totalDur.toFixed(1)}s total).`);
+    return {
+      ok: true,
+      kind: 'manifest',
+      title,
+      beats,
+      raw: candidate,
+      notes,
+      sandbox: {
+        id: `manifest_${Date.now()}`,
+        title,
+        terrain,
+        styleLayer,
+        blueDoctrine: 'blitz_aggressive',
+        redDoctrine: 'attrition_artillery',
+        durationSec: Math.max(4, Math.min(16, finiteOr(first.durationSec, 6))),
+        seed: finiteOr(candidate.seed, 2026),
+        items: synthItems,
+      },
+    };
+  }
+
+  // Format 2: SandboxConfig (`items`)
+  if (Array.isArray(candidate.items)) {
+    const items: SandboxPlacementItem[] = [];
+    for (let i = 0; i < candidate.items.length; i++) {
+      const rawItem = candidate.items[i] as Record<string, unknown>;
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const catalogId = String(rawItem.catalogId ?? rawItem.assetId ?? rawItem.kind ?? '').trim();
+      if (!catalogId) continue;
+      const teamRaw = String(rawItem.team ?? 'blue').toLowerCase();
+      const team: SandboxItemTeam =
+        teamRaw === 'red' || teamRaw === 'beta'
+          ? 'red'
+          : teamRaw === 'prop' || teamRaw === 'neutral'
+            ? 'prop'
+            : 'blue';
+      items.push({
+        id: String(rawItem.id ?? `item_${i + 1}`),
+        catalogId,
+        team,
+        x: finiteOr(rawItem.x, team === 'blue' ? -8 : team === 'red' ? 8 : 0),
+        z: finiteOr(rawItem.z, 0),
+        yawRad: rawItem.yawRad !== undefined ? finiteOr(rawItem.yawRad, 0) : team === 'red' ? Math.PI : 0,
+      });
+    }
+    if (items.length === 0) {
+      return { ok: false, error: 'SandboxConfig "items" array has no valid placements.' };
+    }
+    const title = String(candidate.title ?? 'Pasted Sandbox');
+    notes.push(`Loaded SandboxConfig with ${items.length} placed item(s).`);
+    return {
+      ok: true,
+      kind: 'sandbox_config',
+      title,
+      raw: candidate,
+      notes,
+      sandbox: {
+        id: String(candidate.id ?? `sandbox_${Date.now()}`),
+        title,
+        terrain: normalizeTerrain(candidate.terrain),
+        styleLayer: normalizeStyleLayer(candidate.styleLayer),
+        blueDoctrine: normalizeDoctrine(candidate.blueDoctrine, 'blitz_aggressive'),
+        redDoctrine: normalizeDoctrine(candidate.redDoctrine, 'attrition_artillery'),
+        blueCountry: typeof candidate.blueCountry === 'string' ? candidate.blueCountry : undefined,
+        redCountry: typeof candidate.redCountry === 'string' ? candidate.redCountry : undefined,
+        durationSec: Math.max(4, Math.min(20, finiteOr(candidate.durationSec, 7))),
+        seed: finiteOr(candidate.seed, 1944),
+        items,
+      },
+    };
+  }
+
+  // Format 3: StageSpec v1.0 (`version === '1.0'` OR `units` / `props`)
+  if (
+    candidate.version === '1.0' ||
+    Array.isArray(candidate.units) ||
+    Array.isArray(candidate.props)
+  ) {
+    const items: SandboxPlacementItem[] = [];
+    const units = Array.isArray(candidate.units) ? candidate.units : [];
+    const props = Array.isArray(candidate.props) ? candidate.props : [];
+    const doctrines =
+      root.doctrines && typeof root.doctrines === 'object'
+        ? (root.doctrines as Record<string, unknown>)
+        : {};
+
+    units.forEach((rawUnit, idx) => {
+      const u = rawUnit as Record<string, unknown>;
+      if (!u || typeof u !== 'object') return;
+      const catalogId = String(u.catalogId ?? u.assetId ?? u.id ?? '').trim();
+      if (!catalogId) return;
+      const teamRaw = String(u.team ?? 'alpha').toLowerCase();
+      const team: SandboxItemTeam =
+        teamRaw === 'beta' || teamRaw === 'red' ? 'red' : 'blue';
+      const pos = Array.isArray(u.pos) ? u.pos : [u.x ?? 0, 0, u.z ?? 0];
+      items.push({
+        id: String(u.id ?? `unit_${idx + 1}`),
+        catalogId,
+        team,
+        x: finiteOr(pos[0], team === 'blue' ? -8 : 8),
+        z: finiteOr(pos[2], 0),
+        yawRad: u.yawRad !== undefined ? finiteOr(u.yawRad, 0) : team === 'red' ? Math.PI : 0,
+      });
+    });
+
+    props.forEach((rawProp, idx) => {
+      const p = rawProp as Record<string, unknown>;
+      if (!p || typeof p !== 'object') return;
+      const catalogId = String(p.catalogId ?? p.assetId ?? p.id ?? '').trim();
+      if (!catalogId) return;
+      const pos = Array.isArray(p.pos) ? p.pos : [p.x ?? 0, 0, p.z ?? 0];
+      items.push({
+        id: String(p.id ?? `prop_${idx + 1}`),
+        catalogId,
+        team: 'prop',
+        x: finiteOr(pos[0], 0),
+        z: finiteOr(pos[2], 0),
+        yawRad: p.yawRad !== undefined ? finiteOr(p.yawRad, 0) : 0,
+      });
+    });
+
+    if (items.length === 0) {
+      return { ok: false, error: 'StageSpec has no valid "units" or "props" entries.' };
+    }
+    const title = String(candidate.title ?? 'Pasted StageSpec v1.0');
+    notes.push(
+      `Loaded StageSpec v1.0: ${units.length} unit(s), ${props.length} prop(s).`,
+    );
+    return {
+      ok: true,
+      kind: 'stage_spec',
+      title,
+      raw: candidate,
+      notes,
+      sandbox: {
+        id: `spec_${Date.now()}`,
+        title,
+        terrain: normalizeTerrain(candidate.terrain),
+        styleLayer: normalizeStyleLayer(candidate.styleLayer),
+        blueDoctrine: normalizeDoctrine(doctrines.blue ?? candidate.blueDoctrine, 'blitz_aggressive'),
+        redDoctrine: normalizeDoctrine(doctrines.red ?? candidate.redDoctrine, 'attrition_artillery'),
+        durationSec: Math.max(4, Math.min(20, finiteOr(candidate.durationSec, 7))),
+        seed: finiteOr(candidate.seed, 1944),
+        items,
+      },
+    };
+  }
+
+  return {
+    ok: false,
+    error: 'Unrecognized JSON schema. Expected StageSpec v1.0 (units/props), SandboxConfig (items), or Manifest (beats).',
+  };
+}
+
+/**
+ * Wrap a Battle Sandbox session into a ready-to-export 9:16 Production Manifest JSON
+ * so the Render & Export MP4 pipeline renders it with VO/SFX/captions seamlessly.
+ */
+export function buildSandboxManifestJson(
+  config: SandboxConfig,
+  plan: CompiledSandboxPlan,
+): string {
+  const heroCatalogId =
+    plan.primaryAttacker?.catalogId ??
+    config.items.find((i) => i.team === 'blue')?.catalogId ??
+    'v44:ww2_sherman_silhouette';
+  const manifest = {
+    title: config.title,
+    theaterLabel: `${config.terrain.toUpperCase().replace(/_/g, ' ')} · BATTLE SANDBOX`,
+    aspectRatio: '9:16',
+    silent: true,
+    flags: [config.blueCountry ?? 'IN', config.redCountry ?? 'RU'],
+    beats: [
+      {
+        id: config.id,
+        actionPreset: 'GROUND_TANK_DUEL',
+        catalogAssetId: heroCatalogId,
+        styleLayer: config.styleLayer,
+        durationSec: config.durationSec,
+        world: { terrain: config.terrain === 'ocean' ? 'ocean' : 'desert' },
+        camera: { mode: 'low_angle', fov: 44 },
+        stageRunner: {
+          title: config.title,
+          seed: config.seed,
+          terrain: config.terrain,
+          styleLayer: config.styleLayer,
+          durationSec: config.durationSec,
+        },
+        voText: `${config.title}. ${config.blueDoctrine.replace(/_/g, ' ')} engages ${config.redDoctrine.replace(/_/g, ' ')}.`,
+      },
+    ],
+  };
+  return JSON.stringify(manifest, null, 2);
 }

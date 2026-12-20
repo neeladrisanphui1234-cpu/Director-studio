@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { DIORAMA_INK_HEX } from './dioramaSeaAssets';
+import { makeCelToonMaterial } from './dioramaMotionRig';
 
 export type TacticalSoldierPose =
   | 'march'
@@ -443,8 +444,7 @@ export function createGroundScar(
   if (kind === 'crater') {
     const rimGeo = new THREE.RingGeometry(baseRadius * 0.54, baseRadius * 0.86, 16);
     rimGeo.rotateX(-Math.PI / 2);
-    rimMat = new THREE.MeshToonMaterial({
-      color: 0x453a2e,
+    rimMat = makeCelToonMaterial(0x453a2e, {
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -2,

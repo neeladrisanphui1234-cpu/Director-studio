@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { DIORAMA_INK_HEX } from './dioramaSeaAssets';
+import { makeCelToonMaterial } from './dioramaMotionRig';
 import { clamp01, smooth01, type TacticalSoldierPose } from './dioramaPhysicsSim';
 
 export type { TacticalSoldierPose as SoldierPose };
@@ -26,7 +27,7 @@ function addInkEdges(mesh: THREE.Mesh, thresholdDeg = 22): void {
 }
 
 function makeToonMat(colorHex: number): THREE.MeshToonMaterial {
-  return new THREE.MeshToonMaterial({ color: colorHex });
+  return makeCelToonMaterial(colorHex);
 }
 
 /**

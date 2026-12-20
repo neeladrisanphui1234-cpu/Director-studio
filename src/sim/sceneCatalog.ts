@@ -73,7 +73,7 @@ export const SCENE_IDS = [
   'AIRSPACE_INTERCEPT_ESCORT', 'MARITIME_WATER_CANNON', 'MISSILE_PARADE_ERECT', 'BRIDGE_PONTOON_CROSSING',
   'RADAR_BORDER_WALL', 'DIPLOMATIC_EMBASSY_EVAC', 'NIGHT_CURFEW_BLACKOUT', 'DUAL_FLAG_SHOWDOWN',
   // 65–68 War Rooms & Palaces
-  'WAR_ROOM_TABLE_SLAM', 'EMERGENCY_CABINET_HUDDLE', 'RED_PHONE_HOTLINE', 'GENERAL_MAP_PIN_STRIKE', 'MAP_PIN_STRIKE',
+  'WAR_ROOM_TABLE_SLAM', 'EMERGENCY_CABINET_HUDDLE', 'RED_PHONE_HOTLINE', 'GENERAL_MAP_PIN_STRIKE', 'MAP_PIN_STRIKE', 'VOX_AUTO_MAP',
   // 69–71 Industry & Scramble
   'SHELL_FACTORY_LINE', 'JET_HANGAR_SCRAMBLE', 'PORT_BLOCKADE_YARD',
   // 72–74 Media & Cyber Panic
@@ -222,6 +222,7 @@ const ROWS: Row[] = [
   ['RED_PHONE_HOTLINE', 'WAR_ROOMS', 'war_room_palace', 'night', 6, 'Red Phone Hotline', 'DIRECT LINE · ESCALATION CHECK', 'secure red hotline rings inside high command'],
   ['GENERAL_MAP_PIN_STRIKE', 'WAR_ROOMS', 'war_room_palace', 'night', 6, 'Map Pin Strike Order', 'TARGET MARKED · OPERATION GREENLIT', 'commander drives a target pin into an enemy grid sector'],
   ['MAP_PIN_STRIKE', 'WAR_ROOMS', 'aftermath_map', 'night', 6, 'Tactical Ballistic Map', 'VECTOR TRACK · RANGE TELEMETRY', 'dark tactical ballistic trajectory map showing missile range, arc, and radar pulses'],
+  ['VOX_AUTO_MAP', 'WAR_ROOMS', 'aftermath_map', 'night', 6, 'Vox Auto Map', 'GEOGRAPHIC TRACK · AUTO MAP', 'animated Vox-style tactical theater map with pins, corridors, and callouts'],
 
   // 69–71 Industry & Scramble
   ['SHELL_FACTORY_LINE', 'INDUSTRY_SCRAMBLE', 'industry_civilian', 'dusk', 7, 'Shell Factory Line', 'WAR ECONOMY · 24/7 PRODUCTION', 'artillery shells roll continuously along an automated assembly belt'],
@@ -475,8 +476,50 @@ if (typeof localStorage !== 'undefined') {
   }
 }
 
+/**
+ * Whitelist of the ONLY 2D scenes kept active in the 3D simulation-first studio:
+ * Vox maps (`MAP_PIN_STRIKE`, `VOX_AUTO_MAP`) and data charts (`STAT_BAR_DUEL`, `ESCALATION_METER`).
+ * All other legacy 2D scenes are retired from visible pickers/menus.
+ */
+export const ALLOWED_2D_SCENE_IDS = new Set<string>([
+  'MAP_PIN_STRIKE',
+  'VOX_AUTO_MAP',
+  'STAT_BAR_DUEL',
+  'ESCALATION_METER',
+]);
+
+export function isAllowed2dSceneId(id: string): boolean {
+  const norm = (id ?? '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+  return ALLOWED_2D_SCENE_IDS.has(norm);
+}
+
+export function isRetiredLegacy2dSceneId(id: string): boolean {
+  const norm = (id ?? '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+  return !isAllowed2dSceneId(norm) && !isForgeSceneId(norm) && norm !== 'VIDEO_CLIP';
+}
+
+export const ACTIVE_2D_SCENES: SceneDef[] = SCENE_CATALOG.filter((d) =>
+  ALLOWED_2D_SCENE_IDS.has(d.id),
+);
+
+export const ACTIVE_2D_GROUP_ORDER: SceneGroup[] = [
+  'WAR_ROOMS',
+  'MEDIA_CYBER',
+  'MODERN_ESCALATION',
+];
+
 export function getAllCatalogScenes(): SceneDef[] {
   return [...SCENE_CATALOG, ...CUSTOM_SCENES];
+}
+
+/** Returns only active non-retired 2D scenes (Vox maps + data charts). */
+export function getActiveCatalogScenes(): SceneDef[] {
+  return ACTIVE_2D_SCENES;
+}
+
+/** Returns active non-retired 2D scenes within a given group. */
+export function activeScenesInGroup(g: SceneGroup): SceneDef[] {
+  return ACTIVE_2D_SCENES.filter((d) => d.group === g);
 }
 
 export interface ParsedForgeSceneId {

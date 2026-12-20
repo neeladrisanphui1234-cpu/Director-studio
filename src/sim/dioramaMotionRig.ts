@@ -479,9 +479,7 @@ export function createBarrelFxRig(
   group.add(sideJetNeg);
 
   // 3 low-poly rising/expanding cel-ink smoke puffs
-  const smokeMat = new THREE.MeshToonMaterial({
-    color: 0xcbd5e1,
-    gradientMap: getSharedToonGradientMap(),
+  const smokeMat = makeCelToonMaterial(0xcbd5e1, {
     transparent: true,
     opacity: 0.0,
     depthWrite: false,

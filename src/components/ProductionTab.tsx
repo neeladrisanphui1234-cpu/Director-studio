@@ -61,11 +61,13 @@ import {
   type ProductionTheaterId,
 } from '../sim/factionThemes';
 import {
+  ACTIVE_2D_GROUP_ORDER,
   SCENE_CATALOG,
   SCENE_GROUP_LABELS,
-  SCENE_GROUP_ORDER,
+  activeScenesInGroup,
   applyEraGuardrails,
   formatForgeSceneId,
+  getActiveCatalogScenes,
   getAllCatalogScenes,
   getSceneById,
   isForgeSceneId,
@@ -73,7 +75,6 @@ import {
   isSceneId,
   resolveOrComposeBeatScene,
   sanitizeSceneSpecForEra,
-  scenesInGroup,
   type SceneGroup,
   type SceneId,
 } from '../sim/sceneCatalog';
@@ -192,7 +193,7 @@ const TRIDENT_3D_DEMO_JSON = JSON.stringify(
         actionPreset: 'CIWS_INTERCEPT',
         durationSec: 4.0,
         world: { terrain: 'ocean', backdrop: 'harbor_cranes' },
-        camera: { mode: 'orbit' },
+        camera: { mode: 'flyby' },
         voText: 'Harbor escort tracks inbound seeker and engages rotary CIWS defense.',
       },
       {
@@ -430,12 +431,12 @@ function normalizeAspectRatio(raw?: string): AspectRatioMode | undefined {
 const RENDER_MODE_STORAGE_KEY = 'director_render_mode_v1';
 
 function readStoredRenderMode(): RenderMode {
-  if (typeof window === 'undefined') return '2D';
+  if (typeof window === 'undefined') return '3D';
   try {
     const saved = window.localStorage.getItem(RENDER_MODE_STORAGE_KEY);
-    return saved === '3D' ? '3D' : '2D';
+    return saved === '2D' ? '2D' : '3D';
   } catch {
-    return '2D';
+    return '3D';
   }
 }
 
@@ -617,7 +618,7 @@ export function ProductionTab({
   const [forgeUnitA, setForgeUnitA] = useState<ForgeUnitPreset>('TANK_COLUMN');
   const [forgeUnitB, setForgeUnitB] = useState<ForgeUnitPreset>('SAM_BATTERY');
 
-  const [sceneId, setSceneId] = useState<SceneId>('AWACS_SWEEP');
+  const [sceneId, setSceneId] = useState<SceneId>('MAP_PIN_STRIKE');
   const [theaterId, setTheaterId] = useState<ProductionTheaterId>(() => scenarioToTheater(scenarioId));
   const [localThemes, setLocalThemes] = useState<Record<Faction, FactionTheme>>(() => factionThemes);
   const [countryPickerSide, setCountryPickerSide] = useState<Faction | null>(null);
@@ -755,7 +756,7 @@ export function ProductionTab({
 
   // Batch extraction state (All scenes, Current Group, or Per-Beat Grid -> Clip Vault)
   const [batchScope, setBatchScope] = useState<'all' | 'group'>('all');
-  const [batchGroup, setBatchGroup] = useState<SceneGroup>('AIR_ORBITAL');
+  const [batchGroup, setBatchGroup] = useState<SceneGroup>('WAR_ROOMS');
   const [batch, setBatch] = useState<BatchProgressState>({
     active: false,
     mode: 'catalog',
@@ -1063,7 +1064,7 @@ export function ProductionTab({
 
   const allCatalogScenes = useMemo(() => {
     void catalogVersion;
-    return getAllCatalogScenes();
+    return getActiveCatalogScenes();
   }, [catalogVersion]);
 
   const filteredScenes = useMemo(() => {
@@ -2644,7 +2645,7 @@ export function ProductionTab({
     if (exportingRef.current) return;
     stopPreviewVo();
 
-    const queue = scope === 'all' ? getAllCatalogScenes() : scenesInGroup(batchGroup);
+    const queue = scope === 'all' ? getActiveCatalogScenes() : activeScenesInGroup(batchGroup);
     if (!queue.length) return;
 
     batchCancelledRef.current = false;
@@ -2759,7 +2760,7 @@ export function ProductionTab({
   const redCountry = getCountryByThemeId(localThemes.red.id);
   const blueFlag = getFlagDescriptorForTheme(localThemes.blue);
   const redFlag = getFlagDescriptorForTheme(localThemes.red);
-  const currentGroupScenes = scenesInGroup(batchGroup);
+  const currentGroupScenes = activeScenesInGroup(batchGroup);
 
   const stageTitle =
     mode === 'sequence' && pacedShots.length
@@ -4118,10 +4119,10 @@ export function ProductionTab({
                 <section className="space-y-3 rounded-xl border border-white/10 bg-slate-900/55 p-3.5">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-xs font-semibold text-slate-200">
-                      Sustain Scenes ({filteredScenes.length})
+                      2D Maps &amp; Charts ({filteredScenes.length})
                     </h3>
                     <span className="text-[10px] text-slate-400">
-                      Tap or scroll to audition SFX
+                      Vox maps &amp; charts only · 3D is default
                     </span>
                   </div>
 
@@ -4248,7 +4249,7 @@ export function ProductionTab({
                     >
                       All ({allCatalogScenes.length})
                     </button>
-                    {SCENE_GROUP_ORDER.map((g) => (
+                    {ACTIVE_2D_GROUP_ORDER.map((g) => (
                       <button
                         key={g}
                         type="button"
@@ -5407,9 +5408,9 @@ export function ProductionTab({
                         onChange={(e) => setBatchGroup(e.target.value as SceneGroup)}
                         className="min-h-[42px] w-full rounded-xl border border-white/15 bg-black/50 px-3 text-xs text-slate-100 outline-none focus:border-emerald-400"
                       >
-                        {SCENE_GROUP_ORDER.map((g) => (
+                        {ACTIVE_2D_GROUP_ORDER.map((g) => (
                           <option key={g} value={g}>
-                            {SCENE_GROUP_LABELS[g]} ({scenesInGroup(g).length} clips)
+                            {SCENE_GROUP_LABELS[g]} ({activeScenesInGroup(g).length} clips)
                           </option>
                         ))}
                       </select>

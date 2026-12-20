@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { DIORAMA_INK_HEX } from './dioramaSeaAssets';
+import { makeCelToonMaterial } from './dioramaMotionRig';
 import type {
   ActionBeatBuildContext,
   ActionBeatRuntime,
@@ -108,8 +109,7 @@ function createDirtRoadRibbon(length = 30, width = 3.6, colorHexVal = 0x6f5b43):
   const group = new THREE.Group();
   const geo = new THREE.PlaneGeometry(length, width);
   geo.rotateX(-Math.PI / 2);
-  const mat = new THREE.MeshToonMaterial({
-    color: colorHexVal,
+  const mat = makeCelToonMaterial(colorHexVal, {
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -668,7 +668,7 @@ export function buildUrbanSquadPushBeat(ctx: ActionBeatBuildContext): ActionBeat
   const grenGeo = new THREE.CylinderGeometry(0.11, 0.11, 0.28, 7);
   const grenade = new THREE.Mesh(
     grenGeo,
-    new THREE.MeshToonMaterial({ color: 0x6b7f5e }),
+    makeCelToonMaterial(0x6b7f5e),
   );
   grenade.add(
     new THREE.LineSegments(

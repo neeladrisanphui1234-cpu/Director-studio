@@ -2231,7 +2231,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   scene.add(siloGroup);
   const siloCollar = new THREE.Mesh(
     new THREE.CylinderGeometry(3.4, 3.8, 0.9, 16),
-    new THREE.MeshToonMaterial({ color: '#475569' }),
+    new THREE.MeshToonMaterial({ color: '#475569', gradientMap: getToonGradientMap() }),
   );
   siloCollar.position.y = 0.45;
   siloGroup.add(siloCollar);
@@ -2241,7 +2241,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   );
   siloWell.position.y = 0.46;
   siloGroup.add(siloWell);
-  const siloDoorMat = new THREE.MeshToonMaterial({ color: '#334155' });
+  const siloDoorMat = new THREE.MeshToonMaterial({ color: '#334155', gradientMap: getToonGradientMap() });
   const siloDoorL = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.35, 5.2), siloDoorMat);
   siloDoorL.position.set(-1.35, 0.95, 0);
   siloGroup.add(siloDoorL);
@@ -2251,13 +2251,13 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   const siloMissile = new THREE.Group();
   const icbmBody = new THREE.Mesh(
     new THREE.CylinderGeometry(0.55, 0.65, 6.2, 12),
-    new THREE.MeshToonMaterial({ color: '#e2e8f0' }),
+    new THREE.MeshToonMaterial({ color: '#e2e8f0', gradientMap: getToonGradientMap() }),
   );
   icbmBody.position.y = 3.1;
   siloMissile.add(icbmBody);
   const icbmCone = new THREE.Mesh(
     new THREE.ConeGeometry(0.55, 1.5, 12),
-    new THREE.MeshToonMaterial({ color: '#ef4444' }),
+    new THREE.MeshToonMaterial({ color: '#ef4444', gradientMap: getToonGradientMap() }),
   );
   icbmCone.position.y = 6.95;
   siloMissile.add(icbmCone);
@@ -2275,7 +2275,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   scene.add(radarGroup);
   const radarBase = new THREE.Mesh(
     new THREE.CylinderGeometry(1.1, 1.5, 2.0, 8),
-    new THREE.MeshToonMaterial({ color: '#334155' }),
+    new THREE.MeshToonMaterial({ color: '#334155', gradientMap: getToonGradientMap() }),
   );
   radarBase.position.y = 1.0;
   radarGroup.add(radarBase);
@@ -2283,7 +2283,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   radarDish.position.y = 2.4;
   const dishBowl = new THREE.Mesh(
     new THREE.CylinderGeometry(2.1, 0.4, 0.65, 14),
-    new THREE.MeshToonMaterial({ color: '#94a3b8' }),
+    new THREE.MeshToonMaterial({ color: '#94a3b8', gradientMap: getToonGradientMap() }),
   );
   dishBowl.rotation.x = Math.PI * 0.36;
   radarDish.add(dishBowl);
@@ -2297,7 +2297,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   scene.add(laserBeam);
 
   const droneGeo = new THREE.BoxGeometry(0.75, 0.16, 0.75);
-  const droneMat = new THREE.MeshToonMaterial({ color: '#1e293b' });
+  const droneMat = new THREE.MeshToonMaterial({ color: '#1e293b', gradientMap: getToonGradientMap() });
   const droneSwarmInst = new THREE.InstancedMesh(droneGeo, droneMat, 36);
   droneSwarmInst.visible = false;
   droneSwarmInst.frustumCulled = false;
@@ -2308,7 +2308,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   scene.add(bunkerGateGroup);
   const bunkerFrame = new THREE.Mesh(
     new THREE.BoxGeometry(11, 6.2, 3.6),
-    new THREE.MeshToonMaterial({ color: '#475569' }),
+    new THREE.MeshToonMaterial({ color: '#475569', gradientMap: getToonGradientMap() }),
   );
   bunkerFrame.position.y = 3.1;
   bunkerGateGroup.add(bunkerFrame);
@@ -2320,13 +2320,13 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   bunkerGateGroup.add(bunkerCavity);
   const bunkerDoorL = new THREE.Mesh(
     new THREE.BoxGeometry(3.45, 4.35, 0.6),
-    new THREE.MeshToonMaterial({ color: '#64748b' }),
+    new THREE.MeshToonMaterial({ color: '#64748b', gradientMap: getToonGradientMap() }),
   );
   bunkerDoorL.position.set(-1.72, 2.2, 1.7);
   bunkerGateGroup.add(bunkerDoorL);
   const bunkerDoorR = new THREE.Mesh(
     new THREE.BoxGeometry(3.45, 4.35, 0.6),
-    new THREE.MeshToonMaterial({ color: '#64748b' }),
+    new THREE.MeshToonMaterial({ color: '#64748b', gradientMap: getToonGradientMap() }),
   );
   bunkerDoorR.position.set(1.72, 2.2, 1.7);
   bunkerGateGroup.add(bunkerDoorR);
@@ -2344,13 +2344,13 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   for (let pi = 0; pi < 3; pi++) {
     const pylon = new THREE.Mesh(
       new THREE.CylinderGeometry(0.35, 0.9, 9.5, 4),
-      new THREE.MeshToonMaterial({ color: '#64748b' }),
+      new THREE.MeshToonMaterial({ color: '#64748b', gradientMap: getToonGradientMap() }),
     );
     pylon.position.set(-8 + pi * 8, 4.75, -6);
     powerGridGroup.add(pylon);
     const arm = new THREE.Mesh(
       new THREE.BoxGeometry(4.4, 0.28, 0.35),
-      new THREE.MeshToonMaterial({ color: '#94a3b8' }),
+      new THREE.MeshToonMaterial({ color: '#94a3b8', gradientMap: getToonGradientMap() }),
     );
     arm.position.set(-8 + pi * 8, 7.6, -6);
     powerGridGroup.add(arm);
