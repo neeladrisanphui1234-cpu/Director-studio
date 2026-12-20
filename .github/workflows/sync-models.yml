@@ -17,7 +17,7 @@ jobs:
           SKETCHFAB_TOKEN: ${{ secrets.SKETCHFAB_TOKEN }}
         run: |
           python3 - << 'EOF'
-          import json, os, subprocess, urllib.request
+          import json, os, subprocess, time, urllib.request, urllib.error
           token = os.environ["SKETCHFAB_TOKEN"].strip()
           ua = "Mozilla/5.0"
           manifest = json.load(open("public/models/models.json"))
@@ -31,11 +31,23 @@ jobs:
                   f"https://api.sketchfab.com/v3/models/{item['uid']}/download",
                   headers={"Authorization": f"Token {token}", "User-Agent": ua},
               )
-              url = json.loads(urllib.request.urlopen(req).read())["glb"]["url"]
+              for attempt in range(3):
+                  try:
+                      url = json.loads(urllib.request.urlopen(req).read())["glb"]["url"]
+                      break
+                  except urllib.error.HTTPError as e:
+                      if e.code == 429 and attempt < 2:
+                          wait = 20 * (attempt + 1)
+                          print(f"429 on {item['file']}, waiting {wait}s...")
+                          time.sleep(wait)
+                      else:
+                          raise
               subprocess.check_call(["curl", "-sSL", "--retry", "4", "-A", ua, "-o", dest, url])
               print(f"Downloaded: {dest} ({os.path.getsize(dest)} bytes)")
+              time.sleep(3)
           EOF
       - name: Commit new models
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
