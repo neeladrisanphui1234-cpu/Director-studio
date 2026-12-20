@@ -31,6 +31,13 @@ import {
   resolveLightingMood,
 } from '../sim/dioramaLightingPresets';
 import { WORLD_TERRAIN_ATMOSPHERE, type WorldAtmospherePreset } from '../sim/dioramaWorldAssets';
+import {
+  applyStyleLayerTint,
+  createEnhancedBeatScene,
+  resolveStyleLayer,
+  type EnhancedBeatSceneHandle,
+} from '../sim/dioramaBeatEnhancer';
+import type { DioramaStyleLayer } from '../sim/dioramaEraPacks';
 
 export interface DioramaBeatCanvasProps {
   beat: ShotCue;
@@ -168,6 +175,11 @@ function makeBuildKey(beatIndex: number, beat: ShotCue): string {
     seed: beat.seed,
     mood: beat.mood ?? '',
     speed: clampDioramaSpeed(beat.speed),
+    catalogAssetId: beat.catalogAssetId ?? '',
+    catalogScale: beat.catalogScale ?? 1,
+    styleLayer: beat.styleLayer ?? '',
+    lowAngleTilt: Boolean(beat.lowAngleTilt),
+    stageRunner: beat.stageRunner ?? null,
   });
 }
 
@@ -315,6 +327,7 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
 
       const focusSphere = new THREE.Sphere();
       let activeScene: ActionSceneController | null = null;
+      let activeEnhanced: EnhancedBeatSceneHandle | null = null;
       let activeBuildKey = '';
       let lastRenderedSig = '';
 
@@ -322,25 +335,33 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
         atm: WorldAtmospherePreset,
         focusDist: number,
         moodId?: string,
+        styleLayer?: DioramaStyleLayer | null,
       ) => {
         const mood = resolveLightingMood(moodId, atm);
-        skyUniforms.uTopColor.value.setHex(mood.skyTopHex);
-        skyUniforms.uMidColor.value.setHex(mood.skyMidHex);
-        skyUniforms.uHorizonColor.value.setHex(mood.skyHorizonHex);
-        skyUniforms.uGlowColor.value.setHex(mood.horizonGlowHex ?? mood.skyHorizonHex);
-        renderer.setClearColor(mood.fogHex, 1);
+        const skyTop = styleLayer ? styleLayer.skyTopHex : mood.skyTopHex;
+        const skyMid = styleLayer ? styleLayer.fogHex : mood.skyMidHex;
+        const skyHorizon = styleLayer ? styleLayer.skyHorizonHex : mood.skyHorizonHex;
+        const skyGlow = styleLayer ? styleLayer.accentHex : (mood.horizonGlowHex ?? mood.skyHorizonHex);
+        const fogHex = styleLayer ? styleLayer.fogHex : mood.fogHex;
+        const fogDensity = styleLayer ? styleLayer.fogDensity : mood.fogDensity;
+
+        skyUniforms.uTopColor.value.setHex(skyTop);
+        skyUniforms.uMidColor.value.setHex(skyMid);
+        skyUniforms.uHorizonColor.value.setHex(skyHorizon);
+        skyUniforms.uGlowColor.value.setHex(skyGlow);
+        renderer.setClearColor(fogHex, 1);
         renderer.toneMappingExposure = mood.exposure;
-        scene.background = new THREE.Color(mood.fogHex);
+        scene.background = new THREE.Color(fogHex);
         scene.fog = new THREE.FogExp2(
-          mood.fogHex,
-          Math.min(mood.fogDensity, 0.62 / Math.max(30, focusDist)),
+          fogHex,
+          Math.min(fogDensity, 0.62 / Math.max(30, focusDist)),
         );
         hemi.color.setHex(mood.hemiSkyHex);
         hemi.groundColor.setHex(mood.hemiGroundHex);
         hemi.intensity = mood.hemiIntensity;
         key.color.setHex(mood.keyHex);
         key.intensity = mood.keyIntensity;
-        rim.color.setHex(mood.rimHex);
+        rim.color.setHex(styleLayer ? styleLayer.accentAltHex : mood.rimHex);
         rim.intensity = mood.rimIntensity;
       };
 
@@ -362,24 +383,62 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
         return { w, h, aspect };
       };
 
-      const ensureBeatScene = (targetIdx: number, targetBeat: ShotCue) => {
-        const nextKey = makeBuildKey(targetIdx, targetBeat);
-        if (activeScene && activeBuildKey === nextKey) return;
-
+      const clearActiveScene = () => {
         if (activeScene) {
           scene.remove(activeScene.sceneRoot);
           activeScene.dispose();
           activeScene = null;
         }
+        if (activeEnhanced) {
+          scene.remove(activeEnhanced.root);
+          activeEnhanced.dispose();
+          activeEnhanced = null;
+        }
+      };
+
+      const ensureBeatScene = (targetIdx: number, targetBeat: ShotCue) => {
+        const nextKey = makeBuildKey(targetIdx, targetBeat);
+        if ((activeScene || activeEnhanced) && activeBuildKey === nextKey) return;
+
+        clearActiveScene();
+
+        const styleLayer = resolveStyleLayer(targetBeat.styleLayer);
+        const enhanced = createEnhancedBeatScene({
+          actionPreset: targetBeat.actionPreset,
+          catalogAssetId: targetBeat.catalogAssetId,
+          catalogScale: targetBeat.catalogScale,
+          styleLayer: targetBeat.styleLayer,
+          lowAngleTilt: targetBeat.lowAngleTilt,
+          stageRunner: targetBeat.stageRunner,
+        });
+
+        if (enhanced) {
+          scene.add(enhanced.root);
+          enhanced.getFocusSphere(focusSphere);
+          applyAtmosphere(
+            initAtm,
+            Math.max(24, focusSphere.radius * 2.4),
+            targetBeat.mood,
+            enhanced.styleLayer,
+          );
+          activeEnhanced = enhanced;
+          activeBuildKey = nextKey;
+          lastRenderedSig = '';
+          return;
+        }
 
         const spec = resolveBeatToDioramaSpec(targetBeat);
         const ctrl = createDioramaActionScene(spec);
+        if (styleLayer) {
+          applyStyleLayerTint(ctrl.sceneRoot, styleLayer);
+        }
         scene.add(ctrl.sceneRoot);
         ctrl.getCameraFocusSphere(focusSphere);
         applyAtmosphere(
           ctrl.getAtmosphere(),
           Math.max(24, focusSphere.radius * 2.4),
           targetBeat.mood,
+          styleLayer,
         );
 
         activeScene = ctrl;
@@ -400,10 +459,12 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
         if (overrideIndex !== undefined) latestBeatIndexRef.current = overrideIndex;
         if (overrideStartTime !== undefined) latestBeatStartRef.current = overrideStartTime;
 
-        if (!beatToUse?.actionPreset) return;
+        if (!beatToUse?.actionPreset && !beatToUse?.catalogAssetId && !beatToUse?.stageRunner) {
+          return;
+        }
 
         ensureBeatScene(idxToUse, beatToUse);
-        if (!activeScene) return;
+        if (!activeScene && !activeEnhanced) return;
 
         const { aspect } = syncViewportSize();
         const speed = clampDioramaSpeed(beatToUse.speed);
@@ -412,9 +473,14 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
         if (sig === lastRenderedSig) return;
         lastRenderedSig = sig;
 
-        activeScene.update(localT);
-        const spec = activeScene.getSpec();
-        activeScene.evaluateActionCamera(camera, localT, aspect, spec.camera);
+        if (activeEnhanced) {
+          activeEnhanced.update(localT);
+          activeEnhanced.evaluateCamera(camera, localT, aspect);
+        } else if (activeScene) {
+          activeScene.update(localT);
+          const spec = activeScene.getSpec();
+          activeScene.evaluateActionCamera(camera, localT, aspect, spec.camera);
+        }
         renderer.render(scene, camera);
       };
 
@@ -446,11 +512,7 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
         window.cancelAnimationFrame(rafId);
         resizeObserver?.disconnect();
         runtimeRef.current = null;
-        if (activeScene) {
-          scene.remove(activeScene.sceneRoot);
-          activeScene.dispose();
-          activeScene = null;
-        }
+        clearActiveScene();
         skyGeo.dispose();
         skyMat.dispose();
         envRT?.dispose();
@@ -470,7 +532,7 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
     return (
       <div
         ref={mountRef}
-        aria-label={`3D Diorama Preview: ${beat.actionPreset ?? ''}`}
+        aria-label={`3D Diorama Preview: ${beat.catalogAssetId ?? beat.actionPreset ?? (beat.stageRunner ? 'Stage Runner' : '')}`}
         className={className}
       />
     );

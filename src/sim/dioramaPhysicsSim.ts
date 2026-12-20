@@ -180,14 +180,14 @@ export function computeBlastImpulse(
 
 /**
  * Monotonic hit-stop effective time helper:
- * slows playback to `slowScale` (default 0.25x) for `holdDur` (~0.09s) right at `impactT`.
- * Pure f(t), strictly monotonic so scrubbing backward restores exact frames.
+ * slows playback to `slowScale` (default 0.22x) for `holdDur` (default 0.14s, within 0.10–0.16s)
+ * right at `impactT`. Pure f(t), strictly monotonic so scrubbing backward restores exact frames.
  */
 export function evalHitStopEffectiveTime(
   t: number,
   impactT: number,
-  holdDur = 0.09,
-  slowScale = 0.25,
+  holdDur = 0.14,
+  slowScale = 0.22,
 ): number {
   if (t <= impactT) return t;
   const dt = t - impactT;
@@ -199,7 +199,7 @@ export function evalHitStopEffectiveTime(
 
 /**
  * Damped harmonic camera shake law: exp(-decay * dt) * sin(freq * dt).
- * Default constants match exp(-8 * dt) * sin(42 * dt).
+ * Default constants match exact exp(-8 * dt) * sin(42 * dt).
  */
 export function evalDampedHarmonicShake(
   t: number,
@@ -218,6 +218,50 @@ export function evalDampedHarmonicShake(
     y: amplitude * 0.72 * env * Math.sin(freq * 1.18 * dt + 0.9),
     z: amplitude * 0.48 * env * Math.cos(freq * 0.86 * dt),
     active: env > 0.01,
+  };
+}
+
+export interface MajorHitImpactWarp {
+  effectiveTime: number;
+  hitStopActive: boolean;
+  zoomOutActive: boolean;
+  dtSinceImpact: number;
+  shake: { x: number; y: number; z: number; active: boolean };
+  flashAlpha: number;
+}
+
+/**
+ * Unified major-hit impact response across all domains (tank, jet, ship, TEL, wall breach, squad):
+ *  - 0.10–0.16s slow-mo hit-stop (default 0.14s at 0.22x speed)
+ *  - damped harmonic shake exp(-8 * dt) * sin(42 * dt)
+ *  - zoom-out window (1.45s) pulling camera cleanly outside boundingRadius * 3.0
+ */
+export function evalMajorHitImpactWarp(
+  t: number,
+  impactT: number,
+  holdDur = 0.14,
+  slowScale = 0.22,
+  shakeAmp = 0.44,
+): MajorHitImpactWarp {
+  const clampedHold = Math.max(0.1, Math.min(0.16, holdDur));
+  const effectiveTime = evalHitStopEffectiveTime(t, impactT, clampedHold, slowScale);
+  const dt = t - impactT;
+  const hitStopActive = dt >= 0 && dt <= clampedHold;
+  const zoomOutActive = dt >= 0 && dt <= 1.45;
+  const shake = evalDampedHarmonicShake(t, impactT, shakeAmp, 8, 42);
+  const flashAlpha =
+    hitStopActive
+      ? 0.62 * (1 - dt / clampedHold)
+      : dt > clampedHold && dt < clampedHold + 0.18
+        ? 0.28 * (1 - (dt - clampedHold) / 0.18)
+        : 0;
+  return {
+    effectiveTime,
+    hitStopActive,
+    zoomOutActive,
+    dtSinceImpact: dt,
+    shake,
+    flashAlpha,
   };
 }
 

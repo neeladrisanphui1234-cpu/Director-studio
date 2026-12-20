@@ -101,6 +101,10 @@ import {
   type ShotCue,
   type VoxStyleConfig,
 } from '../capture/ProductionRenderer';
+import {
+  buildEpisodeEventsExportJson,
+  type EpisodeBeatDescriptor,
+} from '../sim/dioramaEpisodePlayer';
 import { generateScriptAndVoiceover } from '../capture/DirectorAiClient';
 import {
   copySceneAuditReport,
@@ -163,6 +167,11 @@ import { DioramaBeatCanvas, type DioramaBeatCanvasHandle } from './DioramaBeatCa
 import { DioramaSceneGallery } from './DioramaSceneGallery';
 import type { TacticalOverlaySpec } from '../sim/dioramaTacticalOverlay';
 import type { VoxMapSpec } from '../sim/voxMaps';
+import {
+  DIORAMA_STYLE_LAYERS,
+  type DioramaStyleLayerId,
+} from '../sim/dioramaEraPacks';
+import type { StageRunnerConfig } from '../sim/dioramaStageRunner';
 import { ErrorBoundary } from './ErrorBoundary';
 
 const TRIDENT_3D_DEMO_JSON = JSON.stringify(
@@ -679,7 +688,7 @@ export function ProductionTab({
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [burnInCaptions, setBurnInCaptions] = useState(false);
-  const [silentExport, setSilentExport] = useState(false);
+  const [silentExport, setSilentExport] = useState(true);
   const silentExportRef = useRef(silentExport);
   silentExportRef.current = silentExport;
   const [audioPreset, setAudioPreset] = useState<AudioPresetId>('cinematic');
@@ -1044,7 +1053,7 @@ export function ProductionTab({
     if (mode !== 'sequence' || !pacedShots.length) return null;
     const clampedIdx = Math.max(0, Math.min(pacedShots.length - 1, activeBeatCursor.index));
     const shot = pacedShots[clampedIdx];
-    if (!shot?.actionPreset) return null;
+    if (!shot?.actionPreset && !shot?.catalogAssetId && !shot?.stageRunner) return null;
     return {
       index: clampedIdx,
       startTime: activeBeatCursor.startTime,
@@ -1252,7 +1261,7 @@ export function ProductionTab({
           ? prev
           : { index: cur.index, startTime: cur.startTime },
       );
-      if (cur.shot?.actionPreset) {
+      if (cur.shot?.actionPreset || cur.shot?.catalogAssetId || cur.shot?.stageRunner) {
         dioramaCanvasRef.current?.renderAt(t, cur.shot, cur.index, cur.startTime);
       } else {
         renderShotList(
@@ -1630,6 +1639,11 @@ export function ProductionTab({
               speed?: number;
               overlaySpec?: TacticalOverlaySpec;
               voxMapSpec?: VoxMapSpec;
+              catalogAssetId?: string;
+              catalogScale?: number;
+              styleLayer?: DioramaStyleLayerId;
+              lowAngleTilt?: boolean;
+              stageRunner?: StageRunnerConfig;
             }>;
           };
 
@@ -1971,6 +1985,19 @@ export function ProductionTab({
                 : beat.overlaySpec
                   ? { overlaySpec: beat.overlaySpec }
                   : {}),
+              ...(typeof beat.catalogAssetId === 'string' && beat.catalogAssetId.trim()
+                ? { catalogAssetId: beat.catalogAssetId.trim() }
+                : {}),
+              ...(typeof beat.catalogScale === 'number' && Number.isFinite(beat.catalogScale) && beat.catalogScale > 0
+                ? { catalogScale: beat.catalogScale }
+                : {}),
+              ...(beat.styleLayer && beat.styleLayer in DIORAMA_STYLE_LAYERS
+                ? { styleLayer: beat.styleLayer }
+                : {}),
+              ...(typeof beat.lowAngleTilt === 'boolean'
+                ? { lowAngleTilt: beat.lowAngleTilt }
+                : {}),
+              ...(beat.stageRunner ? { stageRunner: beat.stageRunner } : {}),
             });
           }
 
@@ -3179,7 +3206,7 @@ export function ProductionTab({
   "flags": ["INDIA", "PAKISTAN"],
   "theater": "ladakh",
   "stylePreset": "BORDERLANDS_INK",
-  "silent": false,
+  "silent": true,
   "beats": [
     {
       "sceneId": "TANK_FENDER_CAM",
@@ -4709,6 +4736,27 @@ export function ProductionTab({
                                     </select>
 
                                     <select
+                                      value={s.styleLayer ?? ''}
+                                      disabled={exporting}
+                                      aria-label="3D beat style layer"
+                                      onChange={(e) =>
+                                        updateBeat({
+                                          styleLayer: (e.target.value || undefined) as
+                                            | DioramaStyleLayerId
+                                            | undefined,
+                                        })
+                                      }
+                                      className="rounded border border-fuchsia-400/40 bg-black/60 px-1.5 py-0.5 text-[10px] text-fuchsia-200"
+                                    >
+                                      <option value="">Style: Default</option>
+                                      {Object.values(DIORAMA_STYLE_LAYERS).map((layer) => (
+                                        <option key={layer.id} value={layer.id}>
+                                          {layer.label}
+                                        </option>
+                                      ))}
+                                    </select>
+
+                                    <select
                                       value={curTerrain}
                                       disabled={exporting}
                                       aria-label="3D beat terrain"
@@ -4897,6 +4945,50 @@ export function ProductionTab({
                                 </div>
                               );
                             })()}
+                            {(!s.actionPreset || !ACTION_REGISTRY[s.actionPreset]) &&
+                              (s.catalogAssetId || s.stageRunner) && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="flex flex-wrap items-center gap-1 border-t border-cyan-400/20 pt-1.5"
+                                >
+                                  <span className="rounded border border-cyan-400/50 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-cyan-200">
+                                    3D: {s.catalogAssetId ?? 'Stage Runner'}
+                                  </span>
+                                  <select
+                                    value={s.styleLayer ?? ''}
+                                    disabled={exporting}
+                                    aria-label="3D enhanced beat style layer"
+                                    onChange={(e) =>
+                                      updateBeat({
+                                        styleLayer: (e.target.value || undefined) as
+                                          | DioramaStyleLayerId
+                                          | undefined,
+                                      })
+                                    }
+                                    className="rounded border border-fuchsia-400/40 bg-black/60 px-1.5 py-0.5 text-[10px] text-fuchsia-200"
+                                  >
+                                    <option value="">Style: Default</option>
+                                    {Object.values(DIORAMA_STYLE_LAYERS).map((layer) => (
+                                      <option key={layer.id} value={layer.id}>
+                                        {layer.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  {s.catalogAssetId && (
+                                    <label className="flex items-center gap-1 text-[10px] text-slate-300">
+                                      <input
+                                        type="checkbox"
+                                        checked={Boolean(s.lowAngleTilt)}
+                                        disabled={exporting}
+                                        onChange={(e) =>
+                                          updateBeat({ lowAngleTilt: e.target.checked })
+                                        }
+                                      />
+                                      Low-Angle
+                                    </label>
+                                  )}
+                                </div>
+                              )}
                           </div>
                         );
                       })}
@@ -4986,6 +5078,107 @@ export function ProductionTab({
                         : silentExport
                           ? 'Render Silent MP4'
                           : 'Render 60fps MP4'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pacedShots.length === 0}
+                      onClick={() => {
+                        const rawEvents = collectTimelineExportEvents(
+                          pacedShots,
+                          pacingRef.current,
+                          eraRef.current,
+                        );
+                        // Build cumulative episode beat descriptors with per-beat local timestamps & camera telemetry
+                        let cursor = 0;
+                        const beatDescriptors: EpisodeBeatDescriptor[] = pacedShots.map((shot, idx) => {
+                          const dur = resolvePacedDuration(
+                            getSceneById(shot.sceneId).durationSec,
+                            pacingRef.current,
+                            shot.voBuffer?.duration,
+                          );
+                          const beatStart = cursor;
+                          const beatEnd = cursor + dur;
+                          cursor = beatEnd;
+                          const beatEvts: Array<{
+                            t: number;
+                            type: string;
+                            label: string;
+                            intensity: number;
+                            sfx?: string;
+                            anchor: { x: number; y: number; z: number };
+                            data?: Record<string, unknown>;
+                          }> = rawEvents
+                            .filter((ev) => ev.beatIndex === idx)
+                            .map((ev) => ({
+                              t: Math.max(0, Number((ev.timeSec - beatStart).toFixed(3))),
+                              type: ev.type,
+                              label: ev.detail ?? ev.type.replace(/_/g, ' ').toUpperCase(),
+                              intensity: Math.max(0, Math.min(1, ev.sfxGain)),
+                              sfx: shot.sfx,
+                              anchor: { x: 0, y: 1.1, z: 0 },
+                              data: {
+                                beatIndex: ev.beatIndex,
+                                sceneId: ev.sceneId,
+                                sfxTier: ev.sfxTier,
+                                ambientTail: ev.ambientTail,
+                              },
+                            }));
+                          if (beatEvts.length === 0 && shot.sfx) {
+                            beatEvts.push({
+                              t: 0.25,
+                              type: 'sfx',
+                              label: shot.sfx,
+                              intensity: 0.85,
+                              sfx: shot.sfx,
+                              anchor: { x: 0, y: 1.1, z: 0 },
+                              data: { beatIndex: idx, sceneId: shot.sceneId },
+                            });
+                          }
+                          return {
+                            id: `${shot.sceneId}_${idx}`,
+                            actionPreset: shot.sceneId,
+                            title: shot.voText || shot.sceneId,
+                            durationSec: dur,
+                            getCameraPos: (localT) => {
+                              const u = dur > 0 ? localT / dur : 0;
+                              return {
+                                x: Math.sin(u * Math.PI * 0.5 + idx) * 6.5,
+                                y: 4.8 + Math.cos(u * Math.PI) * 1.1,
+                                z: 14.5 - u * 4.2,
+                              };
+                            },
+                            getEvents: () => beatEvts,
+                          };
+                        });
+                        const payload = buildEpisodeEventsExportJson({
+                          title: stageTitle || topic || 'episode',
+                          beats: beatDescriptors,
+                          fps: 60,
+                          sampleRateHz: 10,
+                        });
+                        const stem = (stageTitle || topic || 'episode')
+                          .toLowerCase()
+                          .replace(/[^a-z0-9]+/g, '_')
+                          .replace(/^_|_$/g, '') || 'episode';
+                        const filename = `${stem}_events.json`;
+                        const blob = new Blob([JSON.stringify(payload, null, 2)], {
+                          type: 'application/json',
+                        });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = filename;
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+                        setStatus(`Exported ${filename} (${payload.events.length} events · ${payload.audioTelemetry.samples.length} proximity samples).`);
+                      }}
+                      className="inline-flex min-h-[46px] items-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-500/15 px-3.5 text-xs font-semibold text-amber-100 transition hover:bg-amber-500/25 disabled:opacity-40"
+                      title="Download cumulative episode events JSON with camera-distance attenuation telemetry for FFmpeg foley mastering"
+                    >
+                      <FileJson className="h-4 w-4" />
+                      Export Events JSON
                     </button>
                     <button
                       type="button"

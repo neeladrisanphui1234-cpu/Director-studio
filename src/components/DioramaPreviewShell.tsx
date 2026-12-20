@@ -27,6 +27,7 @@ import {
   Flame,
   Globe,
   Grid2x2,
+  Layers,
   Orbit,
   Pause,
   Plane,
@@ -105,8 +106,9 @@ import {
   WorldAtmospherePreset,
 } from '../sim/dioramaWorldAssets';
 import type { CapturedClip, ScenarioId } from '../sim/types';
+import { StageLabPanel } from './StageLabPanel';
 
-export type PreviewShellTab = 'action' | 'sea' | 'air' | 'ground' | 'space' | 'world';
+export type PreviewShellTab = 'action' | 'sea' | 'air' | 'ground' | 'space' | 'world' | 'stage_lab';
 export type CameraSnapPreset = '3/4' | 'front' | 'side' | 'top' | 'low' | 'reset';
 
 export interface DioramaPreviewShellProps {
@@ -140,6 +142,7 @@ const SHELL_TABS: ReadonlyArray<{
   { id: 'ground', label: 'Ground', Icon: Shield },
   { id: 'space', label: 'Space', Icon: Orbit },
   { id: 'world', label: 'World', Icon: Globe },
+  { id: 'stage_lab', label: 'Stage Lab', Icon: Layers },
 ];
 
 const ACTION_CAMERA_MODES: ReadonlyArray<{ id: string; label: string }> = [
@@ -1096,6 +1099,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
 
       const renderFrameAt = (t: number, forceActionCam?: boolean) => {
         const s = stateRef.current;
+        if (s.activeTab === 'stage_lab') return;
 
         if (s.activeTab === 'action' && actionController) {
           const clamped = Math.max(0, Math.min(actionController.getDuration(), t));
@@ -1263,6 +1267,17 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
         if (resetTime) {
           localTime = 0;
           setTimeSec(0);
+        }
+
+        if (s.activeTab === 'stage_lab') {
+          skyDome.visible = false;
+          soloRefGrid.visible = false;
+          const ovCanvas = overlayCanvasRef.current;
+          if (ovCanvas) {
+            const octx = ovCanvas.getContext('2d');
+            octx?.clearRect(0, 0, ovCanvas.width, ovCanvas.height);
+          }
+          return;
         }
 
         if (s.activeTab === 'action') {
@@ -1759,6 +1774,10 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
         lastPerf = now;
 
         const s = stateRef.current;
+        if (s.activeTab === 'stage_lab') {
+          scheduleNext(tick);
+          return;
+        }
         if (s.playing || (s.activeTab !== 'action' && s.activeTab !== 'world' && s.turntablePlaying)) {
           if (s.activeTab === 'action' && actionController && s.playing) {
             const dur = actionController.getDuration();
@@ -2077,11 +2096,21 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
 
         {/* CENTER 3D VIEWPORT (Never Overlapped by Bottom Bar) */}
         <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#060d14] p-1.5 sm:p-2">
+          {activeTab === 'stage_lab' && (
+            <div className="relative h-full w-full overflow-hidden border border-slate-700/60 bg-[#0b1117]">
+              <StageLabPanel safeZoneVisible={safeZoneVisible} />
+            </div>
+          )}
+
           <div
             className={`relative overflow-hidden border border-slate-700/60 bg-[#0b1724] ${
-              portraitMode ? 'h-full max-h-full' : 'h-full w-full'
+              activeTab === 'stage_lab'
+                ? 'hidden'
+                : portraitMode
+                  ? 'h-full max-h-full'
+                  : 'h-full w-full'
             }`}
-            style={portraitMode ? { aspectRatio: '9 / 16' } : undefined}
+            style={portraitMode && activeTab !== 'stage_lab' ? { aspectRatio: '9 / 16' } : undefined}
           >
             {activeTab === 'air' && (
               <canvas
@@ -2208,6 +2237,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
         </div>
 
         {/* COLLAPSIBLE COMPACT BOTTOM BAR (Never Overlaps 9:16 Canvas) */}
+        {activeTab !== 'stage_lab' && (
         <footer className="z-20 shrink-0 border-t border-slate-700/70 bg-[#0b1724] px-2.5 py-2 sm:px-4">
           {/* Primary Compact Row (Always Visible) */}
           <div className="flex flex-wrap items-center gap-2">
@@ -2890,6 +2920,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
             </div>
           )}
         </footer>
+        )}
       </div>
     );
   },

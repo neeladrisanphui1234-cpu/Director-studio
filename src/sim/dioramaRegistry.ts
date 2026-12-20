@@ -190,10 +190,12 @@ export function applyIffTint(
 
   group.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
-    if (!mesh.isMesh) return;
+    if (!mesh.isMesh || mesh.userData.isContactShadow) return;
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     for (const mat of mats) {
-      if (!(mat instanceof THREE.MeshStandardMaterial)) continue;
+      if (!(mat instanceof THREE.MeshStandardMaterial) && !(mat instanceof THREE.MeshToonMaterial)) {
+        continue;
+      }
       // Preserve brightly glowing amber windows, canopies, and accents; nudge matte hull/deck materials
       if (mat.emissiveIntensity >= 0.2) continue;
       mat.emissive.copy(customTint);

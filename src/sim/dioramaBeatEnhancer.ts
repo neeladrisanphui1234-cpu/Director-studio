@@ -1,7 +1,7 @@
 /**
  * dioramaBeatEnhancer.ts
  * Additive bridge connecting JSON diorama beats (ShotCue) to the unified
- * 173-asset additive catalog (210 total with base v40), 6 swappable style
+ * 188-asset additive catalog (225 total with base v40), 6 swappable style
  * layers, StageRunner impact/bloom/decal playback, and hardened physics.
  *
  * Conventions: pure f(t) deterministic (zero Math.random()), +X forward,
@@ -78,7 +78,11 @@ export function applyStyleLayerTint(
         if (mat.color && mat.color.getHex() !== style.inkHex) {
           mat.color.lerp(groundColor, 0.14);
         }
-        if (mat instanceof THREE.MeshStandardMaterial && mat.emissive && mat.emissiveIntensity > 0) {
+        if (
+          (mat instanceof THREE.MeshStandardMaterial || mat instanceof THREE.MeshToonMaterial) &&
+          mat.emissive &&
+          mat.emissiveIntensity > 0
+        ) {
           mat.emissive.lerp(accentColor, 0.35);
         }
       }

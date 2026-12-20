@@ -87,6 +87,14 @@ import {
   type TacticalOverlaySpec,
 } from '../sim/dioramaTacticalOverlay';
 import {
+  applyStyleLayerTint,
+  createEnhancedBeatScene,
+  resolveStyleLayer,
+  type EnhancedBeatSceneHandle,
+} from '../sim/dioramaBeatEnhancer';
+import type { DioramaStyleLayer, DioramaStyleLayerId } from '../sim/dioramaEraPacks';
+import type { StageRunnerConfig } from '../sim/dioramaStageRunner';
+import {
   renderVoxAutoMap,
   type VoxMapSpec,
 } from '../sim/voxMaps';
@@ -338,6 +346,16 @@ export interface ProductionRenderOptions extends SceneRenderOptions {
   speed?: number;
   /** Optional 2D Tactical Storytelling Overlay drawn after 3D frame blit. */
   overlaySpec?: TacticalOverlaySpec;
+  /** Optional catalog asset ID from CATALOG_ASSETS (v41–v52 unified library). */
+  catalogAssetId?: string;
+  /** Optional uniform scale multiplier for catalogAssetId. */
+  catalogScale?: number;
+  /** Optional swappable style layer overlay from DIORAMA_STYLE_LAYERS. */
+  styleLayer?: DioramaStyleLayerId;
+  /** Optional monumental low-angle camera tilt hint. */
+  lowAngleTilt?: boolean;
+  /** Optional unified StageRunner configuration for impact/bloom/decal beats. */
+  stageRunner?: StageRunnerConfig;
 }
 
 export interface ShotCue {
@@ -428,6 +446,16 @@ export interface ShotCue {
   overlaySpec?: TacticalOverlaySpec;
   /** Optional native Natural Earth 50m Vox-style animated map specification. */
   voxMapSpec?: VoxMapSpec;
+  /** Optional catalog asset ID from CATALOG_ASSETS (v41–v52 unified library). */
+  catalogAssetId?: string;
+  /** Optional uniform scale multiplier for catalogAssetId. */
+  catalogScale?: number;
+  /** Optional swappable style layer overlay from DIORAMA_STYLE_LAYERS. */
+  styleLayer?: DioramaStyleLayerId;
+  /** Optional monumental low-angle camera tilt hint. */
+  lowAngleTilt?: boolean;
+  /** Optional unified StageRunner configuration for impact/bloom/decal beats. */
+  stageRunner?: StageRunnerConfig;
 }
 
 export function resolveShotThemes(
@@ -791,6 +819,7 @@ interface DioramaExportRuntime {
   envRT: THREE.WebGLRenderTarget;
   focusSphere: THREE.Sphere;
   activeScene: ActionSceneController | null;
+  activeEnhanced: EnhancedBeatSceneHandle | null;
   activeBuildKey: string;
   width: number;
   height: number;
@@ -924,6 +953,15 @@ export function disposeDioramaExportRuntime(): void {
     }
     rt.activeScene = null;
   }
+  if (rt.activeEnhanced) {
+    try {
+      rt.scene.remove(rt.activeEnhanced.root);
+      rt.activeEnhanced.dispose();
+    } catch {
+      // ignore disposal errors during teardown
+    }
+    rt.activeEnhanced = null;
+  }
   rt.activeBuildKey = '';
   try {
     rt.skyGeo.dispose();
@@ -1035,6 +1073,7 @@ function getOrCreateDioramaExportRuntime(w: number, h: number): DioramaExportRun
         envRT,
         focusSphere: new THREE.Sphere(),
         activeScene: null,
+        activeEnhanced: null,
         activeBuildKey: '',
         width: w,
         height: h,
@@ -1066,25 +1105,33 @@ function applyDioramaAtmosphere(
   atm: WorldAtmospherePreset,
   focusDist: number,
   moodId?: string,
+  styleLayer?: DioramaStyleLayer | null,
 ): void {
   const mood = resolveLightingMood(moodId, atm);
-  rt.skyUniforms.uTopColor.value.setHex(mood.skyTopHex);
-  rt.skyUniforms.uMidColor.value.setHex(mood.skyMidHex);
-  rt.skyUniforms.uHorizonColor.value.setHex(mood.skyHorizonHex);
-  rt.skyUniforms.uGlowColor.value.setHex(mood.horizonGlowHex ?? mood.skyHorizonHex);
-  rt.renderer.setClearColor(mood.fogHex, 1);
+  const skyTop = styleLayer ? styleLayer.skyTopHex : mood.skyTopHex;
+  const skyMid = styleLayer ? styleLayer.fogHex : mood.skyMidHex;
+  const skyHorizon = styleLayer ? styleLayer.skyHorizonHex : mood.skyHorizonHex;
+  const skyGlow = styleLayer ? styleLayer.accentHex : (mood.horizonGlowHex ?? mood.skyHorizonHex);
+  const fogHex = styleLayer ? styleLayer.fogHex : mood.fogHex;
+  const fogDensity = styleLayer ? styleLayer.fogDensity : mood.fogDensity;
+
+  rt.skyUniforms.uTopColor.value.setHex(skyTop);
+  rt.skyUniforms.uMidColor.value.setHex(skyMid);
+  rt.skyUniforms.uHorizonColor.value.setHex(skyHorizon);
+  rt.skyUniforms.uGlowColor.value.setHex(skyGlow);
+  rt.renderer.setClearColor(fogHex, 1);
   rt.renderer.toneMappingExposure = mood.exposure;
-  rt.scene.background = new THREE.Color(mood.fogHex);
+  rt.scene.background = new THREE.Color(fogHex);
   rt.scene.fog = new THREE.FogExp2(
-    mood.fogHex,
-    Math.min(mood.fogDensity, 0.62 / Math.max(30, focusDist)),
+    fogHex,
+    Math.min(fogDensity, 0.62 / Math.max(30, focusDist)),
   );
   rt.hemi.color.setHex(mood.hemiSkyHex);
   rt.hemi.groundColor.setHex(mood.hemiGroundHex);
   rt.hemi.intensity = mood.hemiIntensity;
   rt.key.color.setHex(mood.keyHex);
   rt.key.intensity = mood.keyIntensity;
-  rt.rim.color.setHex(mood.rimHex);
+  rt.rim.color.setHex(styleLayer ? styleLayer.accentAltHex : mood.rimHex);
   rt.rim.intensity = mood.rimIntensity;
 }
 
@@ -1095,6 +1142,7 @@ function renderDioramaBeatTo2dCtx(
   localT: number,
   opts: ProductionRenderOptions,
 ): boolean {
+  const hasEnhancedFields = Boolean(opts.catalogAssetId || opts.stageRunner);
   const spec = buildDioramaSpecFromFields({
     actionPreset: opts.actionPreset,
     durationSec: opts.durationOverride,
@@ -1106,49 +1154,95 @@ function renderDioramaBeatTo2dCtx(
     camera: opts.camera,
     seed: opts.seed,
   });
-  if (!spec) return false;
+  if (!spec && !hasEnhancedFields) return false;
 
   const rt = getOrCreateDioramaExportRuntime(w, h);
   if (!rt) return false;
 
   const buildKey = JSON.stringify({
     beatIndex: opts.beatIndex ?? -1,
-    actionPreset: spec.actionPreset,
-    duration: spec.duration,
-    world: spec.world,
-    camoA: spec.camoA,
-    camoB: spec.camoB,
-    flagA: spec.flagA,
-    flagB: spec.flagB,
-    seed: spec.seed,
+    actionPreset: spec?.actionPreset ?? opts.actionPreset ?? '',
+    duration: spec?.duration ?? opts.durationOverride ?? 0,
+    world: spec?.world ?? opts.world ?? null,
+    camoA: spec?.camoA ?? opts.camoA ?? '',
+    camoB: spec?.camoB ?? opts.camoB ?? '',
+    flagA: spec?.flagA ?? opts.flagA ?? '',
+    flagB: spec?.flagB ?? opts.flagB ?? '',
+    seed: spec?.seed ?? opts.seed ?? 0,
     mood: opts.mood ?? '',
     speed: clampDioramaSpeed(opts.speed),
+    catalogAssetId: opts.catalogAssetId ?? '',
+    catalogScale: opts.catalogScale ?? 1,
+    styleLayer: opts.styleLayer ?? '',
+    lowAngleTilt: Boolean(opts.lowAngleTilt),
+    stageRunner: opts.stageRunner ?? null,
   });
 
-  if (!rt.activeScene || rt.activeBuildKey !== buildKey) {
+  if ((!rt.activeScene && !rt.activeEnhanced) || rt.activeBuildKey !== buildKey) {
     if (rt.activeScene) {
       rt.scene.remove(rt.activeScene.sceneRoot);
       rt.activeScene.dispose();
       rt.activeScene = null;
     }
-    const ctrl = createDioramaActionScene(spec);
-    rt.scene.add(ctrl.sceneRoot);
-    ctrl.getCameraFocusSphere(rt.focusSphere);
-    applyDioramaAtmosphere(
-      rt,
-      ctrl.getAtmosphere(),
-      Math.max(24, rt.focusSphere.radius * 2.4),
-      opts.mood,
-    );
-    rt.activeScene = ctrl;
-    rt.activeBuildKey = buildKey;
+    if (rt.activeEnhanced) {
+      rt.scene.remove(rt.activeEnhanced.root);
+      rt.activeEnhanced.dispose();
+      rt.activeEnhanced = null;
+    }
+
+    const styleLayer = resolveStyleLayer(opts.styleLayer);
+    const enhanced = createEnhancedBeatScene({
+      actionPreset: opts.actionPreset,
+      catalogAssetId: opts.catalogAssetId,
+      catalogScale: opts.catalogScale,
+      styleLayer: opts.styleLayer,
+      lowAngleTilt: opts.lowAngleTilt,
+      stageRunner: opts.stageRunner,
+    });
+
+    if (enhanced) {
+      rt.scene.add(enhanced.root);
+      enhanced.getFocusSphere(rt.focusSphere);
+      applyDioramaAtmosphere(
+        rt,
+        WORLD_TERRAIN_ATMOSPHERE.ocean,
+        Math.max(24, rt.focusSphere.radius * 2.4),
+        opts.mood,
+        enhanced.styleLayer,
+      );
+      rt.activeEnhanced = enhanced;
+      rt.activeBuildKey = buildKey;
+    } else if (spec) {
+      const ctrl = createDioramaActionScene(spec);
+      if (styleLayer) {
+        applyStyleLayerTint(ctrl.sceneRoot, styleLayer);
+      }
+      rt.scene.add(ctrl.sceneRoot);
+      ctrl.getCameraFocusSphere(rt.focusSphere);
+      applyDioramaAtmosphere(
+        rt,
+        ctrl.getAtmosphere(),
+        Math.max(24, rt.focusSphere.radius * 2.4),
+        opts.mood,
+        styleLayer,
+      );
+      rt.activeScene = ctrl;
+      rt.activeBuildKey = buildKey;
+    } else {
+      return false;
+    }
   }
 
   const speed = clampDioramaSpeed(opts.speed);
   const evalT = Math.max(0, localT) * speed;
   const aspect = w / Math.max(1, h);
-  rt.activeScene.update(evalT);
-  rt.activeScene.evaluateActionCamera(rt.camera, evalT, aspect, spec.camera);
+  if (rt.activeEnhanced) {
+    rt.activeEnhanced.update(evalT);
+    rt.activeEnhanced.evaluateCamera(rt.camera, evalT, aspect);
+  } else if (rt.activeScene && spec) {
+    rt.activeScene.update(evalT);
+    rt.activeScene.evaluateActionCamera(rt.camera, evalT, aspect, spec.camera);
+  }
   rt.renderer.render(rt.scene, rt.camera);
   ctx.drawImage(rt.renderer.domElement, 0, 0, w, h);
   if (opts.overlaySpec) {
@@ -1938,9 +2032,10 @@ function drawBaseSceneWithOverlays(
   }
 
   const activeDioramaEntry = resolveActionRegistryEntry(opts.actionPreset);
+  const hasEnhancedDiorama = Boolean(opts.catalogAssetId || opts.stageRunner);
 
   const tryRenderDioramaBeat = (): boolean => {
-    if (!activeDioramaEntry || !dioramaExportActive) return false;
+    if ((!activeDioramaEntry && !hasEnhancedDiorama) || !dioramaExportActive) return false;
     try {
       const localT = Math.max(0, t);
       return renderDioramaBeatTo2dCtx(ctx, w, h, localT, opts);
@@ -2246,6 +2341,11 @@ function buildShotRenderOpts(
     mood: shot.mood,
     speed: shot.speed,
     overlaySpec: shot.overlaySpec,
+    catalogAssetId: shot.catalogAssetId,
+    catalogScale: shot.catalogScale,
+    styleLayer: shot.styleLayer,
+    lowAngleTilt: shot.lowAngleTilt,
+    stageRunner: shot.stageRunner,
     titleOverride: shot.voText
       ? activeVoCaptionChunk(
           shot.voText,
@@ -3033,7 +3133,7 @@ export async function exportProductionMp4(opts: Mp4ExportOptions): Promise<Mp4Ex
     voxStyle = DEFAULT_VOX_STYLE,
     scenarioId,
     burnInCaptions = false,
-    silent = false,
+    silent = true,
     audioPreset,
     era,
     aspectRatio,

@@ -33,11 +33,11 @@ export function resolveSolidCollisionIter(
   colliders: readonly AABBCollider[],
   iterations = 4
 ): Vec3 {
-  const out: Vec3 = { x: pos.x, y: pos.y, z: pos.z };
+  let out: Vec3 = { x: pos.x, y: pos.y, z: pos.z };
   const passes = Math.max(1, Math.min(8, Math.floor(iterations)));
   for (let p = 0; p < passes; p++) {
     for (let i = 0; i < colliders.length; i++) {
-      resolveCircleAABB(out, radius, colliders[i]);
+      out = resolveCircleAABB(out, radius, colliders[i]);
     }
   }
   return out;

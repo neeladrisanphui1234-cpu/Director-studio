@@ -57,6 +57,7 @@ export function createSilhouetteSoldier(
   const leftLegPivot = new THREE.Group();
   leftLegPivot.position.set(0, 0.56, -0.11);
   const leftLegMesh = new THREE.Mesh(legGeo, darkMat);
+  leftLegMesh.userData.soldierPart = 'gear';
   addInkEdges(leftLegMesh);
   leftLegPivot.add(leftLegMesh);
   root.add(leftLegPivot);
@@ -64,6 +65,7 @@ export function createSilhouetteSoldier(
   const rightLegPivot = new THREE.Group();
   rightLegPivot.position.set(0, 0.56, 0.11);
   const rightLegMesh = new THREE.Mesh(legGeo, darkMat);
+  rightLegMesh.userData.soldierPart = 'gear';
   addInkEdges(rightLegMesh);
   rightLegPivot.add(rightLegMesh);
   root.add(rightLegPivot);
@@ -76,6 +78,7 @@ export function createSilhouetteSoldier(
   // Capsule-like blocky torso
   const torsoGeo = new THREE.CapsuleGeometry(0.18, 0.34, 3, 7);
   const torso = new THREE.Mesh(torsoGeo, uniformMat);
+  torso.userData.soldierPart = 'uniform';
   torso.position.set(0, 0.34, 0);
   torso.scale.set(0.86, 1.0, 1.24);
   addInkEdges(torso, 26);
@@ -84,6 +87,7 @@ export function createSilhouetteSoldier(
   // Faction shoulder stripe collar / band (clear side readability from 9:16 camera)
   const stripeGeo = new THREE.BoxGeometry(0.28, 0.11, 0.52);
   const stripe = new THREE.Mesh(stripeGeo, factionMat);
+  stripe.userData.soldierPart = 'accent';
   stripe.position.set(0.01, 0.53, 0);
   addInkEdges(stripe);
   bodyPivot.add(stripe);
@@ -91,12 +95,14 @@ export function createSilhouetteSoldier(
   // Compact tactical backpack (-X aft)
   const packGeo = new THREE.BoxGeometry(0.18, 0.42, 0.32);
   const pack = new THREE.Mesh(packGeo, darkMat);
+  pack.userData.soldierPart = 'gear';
   pack.position.set(-0.22, 0.35, 0);
   addInkEdges(pack);
   bodyPivot.add(pack);
 
   // Faction tag strip on backpack
   const packTag = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.1, 0.24), factionMat);
+  packTag.userData.soldierPart = 'accent';
   packTag.position.set(-0.31, 0.44, 0);
   addInkEdges(packTag);
   bodyPivot.add(packTag);
@@ -110,11 +116,13 @@ export function createSilhouetteSoldier(
 
   const helmGeo = new THREE.CylinderGeometry(0.13, 0.21, 0.19, 7);
   const helm = new THREE.Mesh(helmGeo, uniformMat);
+  helm.userData.soldierPart = 'uniform';
   helm.position.set(0.01, 0.85, 0);
   addInkEdges(helm, 20);
   bodyPivot.add(helm);
 
   const helmBand = new THREE.Mesh(new THREE.CylinderGeometry(0.185, 0.2, 0.055, 7), factionMat);
+  helmBand.userData.soldierPart = 'band';
   helmBand.position.set(0.01, 0.82, 0);
   addInkEdges(helmBand, 22);
   bodyPivot.add(helmBand);
@@ -126,6 +134,7 @@ export function createSilhouetteSoldier(
   const leftArmPivot = new THREE.Group();
   leftArmPivot.position.set(0.03, 0.54, -0.28);
   const leftArm = new THREE.Mesh(armGeo, uniformMat);
+  leftArm.userData.soldierPart = 'uniform';
   addInkEdges(leftArm);
   leftArmPivot.add(leftArm);
   bodyPivot.add(leftArmPivot);
@@ -133,6 +142,7 @@ export function createSilhouetteSoldier(
   const rightArmPivot = new THREE.Group();
   rightArmPivot.position.set(0.05, 0.54, 0.28);
   const rightArm = new THREE.Mesh(armGeo, uniformMat);
+  rightArm.userData.soldierPart = 'uniform';
   addInkEdges(rightArm);
   rightArmPivot.add(rightArm);
   bodyPivot.add(rightArmPivot);
