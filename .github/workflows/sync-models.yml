@@ -18,6 +18,8 @@ jobs:
         run: |
           python3 - << 'EOF'
           import json, os, subprocess, urllib.request
+          token = os.environ["SKETCHFAB_TOKEN"].strip()
+          ua = "Mozilla/5.0"
           manifest = json.load(open("public/models/models.json"))
           os.makedirs("public/models", exist_ok=True)
           for item in manifest:
@@ -27,10 +29,10 @@ jobs:
                   continue
               req = urllib.request.Request(
                   f"https://api.sketchfab.com/v3/models/{item['uid']}/download",
-                  headers={"Authorization": f"Token {os.environ['SKETCHFAB_TOKEN']}"},
+                  headers={"Authorization": f"Token {token}", "User-Agent": ua},
               )
               url = json.loads(urllib.request.urlopen(req).read())["glb"]["url"]
-              subprocess.check_call(["curl", "-sSL", "--retry", "4", "-o", dest, url])
+              subprocess.check_call(["curl", "-sSL", "--retry", "4", "-A", ua, "-o", dest, url])
               print(f"Downloaded: {dest} ({os.path.getsize(dest)} bytes)")
           EOF
       - name: Commit new models
