@@ -1,0 +1,41 @@
+name: Sync Sketchfab GLB Models
+on:
+  push:
+    paths: ["public/models/models.json"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download missing GLBs from Sketchfab
+        env:
+          SKETCHFAB_TOKEN: ${{ secrets.SKETCHFAB_TOKEN }}
+        run: |
+          python3 - << 'EOF'
+          import json, os, subprocess, urllib.request
+          manifest = json.load(open("public/models/models.json"))
+          os.makedirs("public/models", exist_ok=True)
+          for item in manifest:
+              dest = os.path.join("public/models", item["file"])
+              if os.path.exists(dest):
+                  print(f"Skip existing: {dest}")
+                  continue
+              req = urllib.request.Request(
+                  f"https://api.sketchfab.com/v3/models/{item['uid']}/download",
+                  headers={"Authorization": f"Token {os.environ['SKETCHFAB_TOKEN']}"},
+              )
+              url = json.loads(urllib.request.urlopen(req).read())["glb"]["url"]
+              subprocess.check_call(["curl", "-sSL", "--retry", "4", "-o", dest, url])
+              print(f"Downloaded: {dest} ({os.path.getsize(dest)} bytes)")
+          EOF
+      - name: Commit new models
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add public/models/*.glb
+          git diff --cached --quiet || (git commit -m "chore(models): sync Sketchfab GLB assets" && git push)
