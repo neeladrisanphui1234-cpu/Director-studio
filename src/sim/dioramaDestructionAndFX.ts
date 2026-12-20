@@ -684,15 +684,14 @@ export function createLingeringImpactFx(options?: {
   group.add(fireballCore);
   disposables.push(coreMat);
 
-  // 3. Expanding ground shockwave ring
-  const ringGeo = new THREE.RingGeometry(0.68, 1.0, 36);
+  // 3. Thin subtle dust-ring ripple (no thick flat yellow donut)
+  const ringGeo = new THREE.RingGeometry(0.92, 1.0, 36);
   ringGeo.rotateX(-Math.PI / 2);
   const ringMat = new THREE.MeshBasicMaterial({
-    color: 0xffe09c,
+    color: 0xbda98e,
     transparent: true,
     opacity: 0,
     side: THREE.DoubleSide,
-    blending: THREE.AdditiveBlending,
     depthWrite: false,
     polygonOffset: true,
     polygonOffsetFactor: -3,
@@ -800,14 +799,15 @@ export function updateLingeringImpactFx(
     rig.fireballCore.visible = false;
   }
 
-  // Expanding ground shockwave ring (~1.15s)
-  const ringDur = 1.15;
+  // Thin subtle dust-ring ripple (~0.65s, max radius ~3.5m, opacity 0.35 -> 0)
+  const ringDur = 0.65;
   if (dt <= ringDur) {
     const ru = dt / ringDur;
-    const ease = 1 - Math.pow(1 - ru, 2.4);
+    const ease = 1 - Math.pow(1 - ru, 2.8);
     rig.shockRing.visible = true;
-    rig.shockRing.scale.setScalar(rig.baseScale * (0.65 + ease * 7.8));
-    (rig.shockRing.material as THREE.MeshBasicMaterial).opacity = Math.pow(1 - ru, 1.5) * 0.85;
+    const r = Math.min(3.6, rig.baseScale * (0.45 + ease * 2.85));
+    rig.shockRing.scale.setScalar(r);
+    (rig.shockRing.material as THREE.MeshBasicMaterial).opacity = Math.pow(1 - ru, 1.6) * 0.35;
   } else {
     rig.shockRing.visible = false;
   }

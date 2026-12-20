@@ -30,6 +30,15 @@ export const HERO_GLB_REGISTRY: Record<string, HeroGlbEntry> = {
   'v44:ww2_flak_88_emplacement': { url: '/models/flak_88.glb', targetSize: 3.2, yawOffsetRad: 0 },
 
   fighter_jet: { url: '/models/fighter_jet.glb', targetSize: 5.2, yawOffsetRad: 0 },
+  f16: { url: '/models/f16_lowpoly.glb', targetSize: 5.2, yawOffsetRad: 0 },
+  f16_lowpoly: { url: '/models/f16_lowpoly.glb', targetSize: 5.2, yawOffsetRad: 0 },
+  t90_tank: { url: '/models/t90_tank.glb', targetSize: 3.5, yawOffsetRad: 0 },
+  t90: { url: '/models/t90_tank.glb', targetSize: 3.5, yawOffsetRad: 0 },
+  fpv_drone: { url: '/models/fpv_drone.glb', targetSize: 1.4, yawOffsetRad: 0 },
+  frigate_gorshkov: { url: '/models/frigate_gorshkov.glb', targetSize: 8.5, yawOffsetRad: 0 },
+  submarine_typhoon: { url: '/models/submarine_typhoon.glb', targetSize: 9.0, yawOffsetRad: 0 },
+  submarine_ohio: { url: '/models/submarine_ohio.glb', targetSize: 8.8, yawOffsetRad: 0 },
+  soldier_squad: { url: '/models/soldier_squad.glb', targetSize: 2.2, yawOffsetRad: 0 },
   'v41:ww2_prop_fighter': { url: '/models/fighter_jet.glb', targetSize: 4.8, yawOffsetRad: 0 },
 };
 
@@ -115,6 +124,26 @@ export function applyCelInkTreatment(root: THREE.Object3D, edgeThresholdDeg = 28
   }
 }
 
+const EMBEDDED_FLASH_NAME_RE =
+  /(barrel_fx_rig|muzzle_?flash|blast_?cone|tracer_?glow|gun_?flash|flash_?cone|flame)/i;
+
+/**
+ * Find and hide any embedded muzzle flash, blast cone, tracer glow, or flame child meshes
+ * so they never remain baked/glued onto hull or barrel skins outside strict firing windows.
+ */
+export function hideEmbeddedFlashChildren(root: THREE.Object3D): THREE.Object3D[] {
+  const hidden: THREE.Object3D[] = [];
+  root.traverse((obj) => {
+    if (obj.name === 'muzzle_anchor') return;
+    if (EMBEDDED_FLASH_NAME_RE.test(obj.name || '') || obj.userData?.isEmbeddedFlash) {
+      obj.visible = false;
+      obj.userData.isEmbeddedFlash = true;
+      hidden.push(obj);
+    }
+  });
+  return hidden;
+}
+
 /**
  * Center X/Z at 0, snap bottom flush to y = 0, uniformly scale to targetSize,
  * and wrap in a normalized pivot group.
@@ -147,6 +176,7 @@ function normalizeGlbModel(
   }
 
   wrapper.add(inner);
+  hideEmbeddedFlashChildren(wrapper);
   applyCelInkTreatment(wrapper, 28);
   wrapper.updateMatrixWorld(true);
   return wrapper;
@@ -169,6 +199,7 @@ function cloneNormalizedPrototype(proto: THREE.Group, targetSize: number, yawOff
       clone.position.y -= b2.min.y;
     }
   }
+  hideEmbeddedFlashChildren(clone);
   return clone;
 }
 
@@ -198,8 +229,16 @@ export async function loadHeroGlb(
           missingUrls.add(url);
           return null;
         }
-        const gltf = await glbLoader.loadAsync(url);
+      const gltf = await glbLoader.loadAsync(url);
         const normalized = normalizeGlbModel(gltf.scene, 1.0, 0);
+        normalized.traverse((obj) => {
+          const m = obj as THREE.Mesh;
+          if (m.geometry) m.geometry.userData.__sharedGlbProto = true;
+          if (m.material) {
+            const list = Array.isArray(m.material) ? m.material : [m.material];
+            for (const mat of list) mat.userData.__sharedGlbProto = true;
+          }
+        });
         prototypeCache.set(url, normalized);
         return normalized;
       } catch {
@@ -235,7 +274,7 @@ export async function loadHeroGlbFromFile(
   }
 }
 
-/** Dispose a cloned GLB group safely without touching shared outline material. */
+/** Dispose a cloned GLB group safely without touching shared outline material or cached prototypes. */
 export function disposeGlbGroup(root: THREE.Object3D): void {
   const geos = new Set<THREE.BufferGeometry>();
   const mats = new Set<THREE.Material>();
@@ -244,11 +283,13 @@ export function disposeGlbGroup(root: THREE.Object3D): void {
       geometry?: THREE.BufferGeometry;
       material?: THREE.Material | THREE.Material[];
     };
-    if (anyObj.geometry) geos.add(anyObj.geometry);
+    if (anyObj.geometry && !anyObj.geometry.userData?.__sharedGlbProto) {
+      geos.add(anyObj.geometry);
+    }
     if (anyObj.material) {
       const list = Array.isArray(anyObj.material) ? anyObj.material : [anyObj.material];
       for (const m of list) {
-        if (m !== sharedOutlineMat) mats.add(m);
+        if (m !== sharedOutlineMat && !m.userData?.__sharedGlbProto) mats.add(m);
       }
     }
   });
@@ -325,8 +366,8 @@ export function createGradientSkyDome(
       varying vec3 vWorldPos;
       void main() {
         float h = clamp(normalize(vWorldPos).y * 0.5 + 0.5, 0.0, 1.0);
-        float t = smoothstep(0.45, 0.92, h);
-        vec3 col = mix(uHorizon, uMid, smoothstep(0.42, 0.65, h));
+        float t = smoothstep(0.55, 0.94, h);
+        vec3 col = mix(uHorizon, uMid, smoothstep(0.50, 0.72, h));
         col = mix(col, uTop, t);
         gl_FragColor = vec4(col, 1.0);
       }

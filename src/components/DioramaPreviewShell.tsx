@@ -408,6 +408,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
     }, [actionPresets, initialPreset]);
 
     const [activeTab, setActiveTab] = useState<PreviewShellTab>(initialTab);
+    const [stageLabAdvanced, setStageLabAdvanced] = useState<boolean>(false);
     const [controlsExpanded, setControlsExpanded] = useState<boolean>(() =>
       typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
     );
@@ -2049,7 +2050,8 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
 
     return (
       <div className="relative flex h-full w-full flex-col overflow-hidden bg-[#071019] text-slate-100 select-none">
-        {/* PERSISTENT HORIZONTAL SCROLLABLE TOP TAB BAR (Always Visible on Mobile) */}
+        {/* PERSISTENT HORIZONTAL SCROLLABLE TOP TAB BAR (hidden in clean default Command Console view unless Advanced is toggled) */}
+        {(activeTab !== 'stage_lab' || stageLabAdvanced) && (
         <header className="z-20 flex shrink-0 items-center justify-between gap-2 border-b border-slate-700/70 bg-[#0b1724] px-2.5 py-2 sm:px-4">
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto no-scrollbar">
             {SHELL_TABS.map(({ id, label, Icon }) => {
@@ -2107,6 +2109,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
             )}
           </div>
         </header>
+        )}
 
         {/* CENTER 3D VIEWPORT (Never Overlapped by Bottom Bar) */}
         <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#060d14] p-1.5 sm:p-2">
@@ -2115,6 +2118,7 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
               <StageLabPanel
                 safeZoneVisible={safeZoneVisible}
                 onSendToExport={onSendSandboxToExport}
+                onAdvancedChange={setStageLabAdvanced}
               />
             </div>
           )}

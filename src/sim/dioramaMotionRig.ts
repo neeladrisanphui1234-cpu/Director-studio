@@ -451,6 +451,8 @@ export function createBarrelFxRig(
   });
   const coreGeo = new THREE.SphereGeometry(0.16 * scale, 8, 6);
   const core = new THREE.Mesh(coreGeo, coreMat);
+  core.name = 'muzzle_flash_core';
+  core.visible = false;
   core.position.set(0.06 * scale, 0, 0);
   core.scale.set(1.5, 0.85, 0.85);
   group.add(core);
@@ -465,6 +467,8 @@ export function createBarrelFxRig(
   const forwardConeGeo = new THREE.ConeGeometry(0.22 * scale, 0.88 * scale, 6);
   forwardConeGeo.rotateZ(-Math.PI / 2);
   const forwardSpike = new THREE.Mesh(forwardConeGeo, spikeMat);
+  forwardSpike.name = 'muzzle_flash_blast_cone';
+  forwardSpike.visible = false;
   forwardSpike.position.set(0.46 * scale, 0, 0);
   group.add(forwardSpike);
 
@@ -472,10 +476,14 @@ export function createBarrelFxRig(
   const sideConeGeo = new THREE.ConeGeometry(0.11 * scale, 0.56 * scale, 5);
   sideConeGeo.rotateX(Math.PI / 2);
   const sideJetPos = new THREE.Mesh(sideConeGeo, spikeMat);
+  sideJetPos.name = 'muzzle_flash_jet_pos';
+  sideJetPos.visible = false;
   sideJetPos.position.set(0.08 * scale, 0, 0.28 * scale);
   group.add(sideJetPos);
 
   const sideJetNeg = new THREE.Mesh(sideConeGeo, spikeMat);
+  sideJetNeg.name = 'muzzle_flash_jet_neg';
+  sideJetNeg.visible = false;
   sideJetNeg.rotation.y = Math.PI;
   sideJetNeg.position.set(0.08 * scale, 0, -0.28 * scale);
   group.add(sideJetNeg);
@@ -490,6 +498,8 @@ export function createBarrelFxRig(
   const puffs: THREE.Mesh[] = [];
   for (let i = 0; i < 3; i++) {
     const puff = new THREE.Mesh(puffGeo, smokeMat);
+    puff.name = `muzzle_flash_smoke_${i}`;
+    puff.visible = false;
     puff.userData.excludeFromBounds = true;
     group.add(puff);
     puffs.push(puff);
@@ -517,6 +527,9 @@ export function createBarrelFxRig(
       spikeMat.opacity = Math.min(1, 0.92 - state.fireU * 0.55);
     }
 
+    for (let i = 0; i < puffs.length; i++) {
+      puffs[i].visible = showSmoke;
+    }
     smokeMat.opacity = state.smokeAlpha;
     for (let i = 0; i < puffs.length; i++) {
       const puff = puffs[i];

@@ -103,6 +103,95 @@ import {
   defaultMoodForTerrain,
   groundTextureKindForTerrain,
 } from '../sim/dioramaLightingPresets';
+import {
+  type CompiledTacTimeline,
+  DEFAULT_TAC_PRESET_ID,
+  type EvaluatedTacFrame,
+  STARTER_TAC_SCRIPT,
+  TAC_HERO_PRESETS,
+  buildTacSfxCuesJson,
+  compileTacDsl,
+} from '../sim/tacDslCompiler';
+import {
+  type TacConsoleRunnerHandle,
+  createTacConsoleRunner,
+} from '../sim/tacConsoleRunner';
+import {
+  EMPTY_TAC_OVERLAY,
+  type ProjectedTacCallout,
+  type ProjectedTacLockOn,
+  TacCutsceneOverlay,
+  type TacOverlaySnapshot,
+  drawTacOverlaysToCanvas,
+} from './TacCutsceneOverlay';
+
+const _tacProjVec = new THREE.Vector3();
+
+function projectTacOverlaySnapshot(
+  frame: EvaluatedTacFrame,
+  camera: THREE.PerspectiveCamera,
+): { snapshot: TacOverlaySnapshot; sig: string } {
+  const isFlir = frame.camera.preset === 'FLIR';
+  const flirGun = frame.camera.gun ?? '105MM';
+  const radar = frame.activeRadar;
+  const lensSmear = frame.activeLensSmear;
+  const callouts: ProjectedTacCallout[] = [];
+  const locks: ProjectedTacLockOn[] = [];
+
+  for (let i = 0; i < frame.activeCallouts.length; i++) {
+    const co = frame.activeCallouts[i];
+    _tacProjVec.set(co.worldPos.x, co.worldPos.y, co.worldPos.z).project(camera);
+    if (_tacProjVec.z > 1) continue;
+    const rawX = (_tacProjVec.x * 0.5 + 0.5) * 100;
+    const rawY = (-_tacProjVec.y * 0.5 + 0.5) * 100;
+    const offsetX = rawX > 52 ? rawX - 28 : rawX + 3;
+    const xPct = Math.max(6, Math.min(56, offsetX));
+    const yPct = Math.max(12, Math.min(74, rawY - 4));
+    callouts.push({
+      id: co.id,
+      text: co.text,
+      xPct,
+      yPct,
+      opacity: co.opacity,
+    });
+  }
+
+  for (let i = 0; i < frame.activeLocks.length; i++) {
+    const lk = frame.activeLocks[i];
+    _tacProjVec.set(lk.worldPos.x, lk.worldPos.y, lk.worldPos.z).project(camera);
+    if (_tacProjVec.z > 1) continue;
+    const rawX = (_tacProjVec.x * 0.5 + 0.5) * 100;
+    const rawY = (-_tacProjVec.y * 0.5 + 0.5) * 100;
+    const xPct = Math.max(10, Math.min(90, rawX));
+    const yPct = Math.max(12, Math.min(82, rawY));
+    locks.push({
+      id: lk.id,
+      targetId: lk.targetId,
+      xPct,
+      yPct,
+      opacity: lk.opacity,
+    });
+  }
+
+  const radarSig = radar
+    ? `${radar.id}:${Math.round(radar.sweepAngleRad * 20)}:${Math.round(radar.opacity * 20)}`
+    : '';
+  const smearSig = lensSmear
+    ? `${lensSmear.id}:${Math.round(lensSmear.dripProgress * 24)}:${Math.round(lensSmear.opacity * 20)}`
+    : '';
+  const coSig = callouts
+    .map((c) => `${c.id}:${Math.round(c.xPct)}:${Math.round(c.yPct)}:${Math.round(c.opacity * 20)}`)
+    .join('|');
+  const lkSig = locks
+    .map((l) => `${l.id}:${Math.round(l.xPct)}:${Math.round(l.yPct)}:${Math.round(l.opacity * 20)}`)
+    .join('|');
+  const sig = `${isFlir ? 1 : 0}|${flirGun}|${radarSig}|${smearSig}|${coSig}|${lkSig}`;
+
+  return {
+    snapshot: { isFlir, flirGun, radar, lensSmear, callouts, locks },
+    sig,
+  };
+}
 
 function combatClassToCampaignKind(catalogId: string): CampaignUnitState['kind'] {
   const cls = resolveCombatClass(catalogId);
@@ -137,7 +226,7 @@ const DEMO_DURATION_SEC = 6.0;
 const GRID_XS = [-10, -7.5, -5, -2.5, 0, 2.5, 5, 7.5, 10] as const;
 const GRID_ZS = [-6, -3, 0, 3, 6] as const;
 
-type LabMode = 'inspector' | 'sandbox' | 'script';
+type LabMode = 'command' | 'inspector' | 'sandbox' | 'script';
 
 interface SandboxUnitActor {
   item: SandboxPlacementItem;
@@ -187,11 +276,21 @@ export const StageLabPanel: React.FC<{
   onClose?: () => void;
   safeZoneVisible?: boolean;
   onSendToExport?: (payload: StageLabExportPayload) => void;
-}> = ({ onClose, safeZoneVisible: externalSafeZone, onSendToExport }) => {
+  onAdvancedChange?: (open: boolean) => void;
+}> = ({ onClose, safeZoneVisible: externalSafeZone, onSendToExport, onAdvancedChange }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const showSafeZone = Boolean(externalSafeZone);
 
-  const [mode, setMode] = useState<LabMode>('sandbox');
+  const [mode, setMode] = useState<LabMode>('command');
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+  const [activeTacPresetId, setActiveTacPresetId] = useState<string | null>(DEFAULT_TAC_PRESET_ID);
+  const [tacText, setTacText] = useState<string>(STARTER_TAC_SCRIPT);
+  const [compiledTac, setCompiledTac] = useState<CompiledTacTimeline>(() =>
+    compileTacDsl(STARTER_TAC_SCRIPT),
+  );
+  const [tacOverlay, setTacOverlay] = useState<TacOverlaySnapshot>(EMPTY_TAC_OVERLAY);
+  const [sfxCopyStatus, setSfxCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle');
+  const [mobileScriptOpen, setMobileScriptOpen] = useState(false);
   const [era, setEra] = useState<'all' | CatalogEra>('all');
   const [category, setCategory] = useState<'all' | CatalogCategory>('all');
   const [selectedId, setSelectedId] = useState<string>(CATALOG_ASSETS[0]?.id ?? '');
@@ -205,6 +304,10 @@ export const StageLabPanel: React.FC<{
   const [blastDemo, setBlastDemo] = useState<boolean>(false);
   const [playing, setPlaying] = useState<boolean>(true);
   const [scrubSec, setScrubSec] = useState<number>(0);
+
+  useEffect(() => {
+    onAdvancedChange?.(advancedOpen);
+  }, [advancedOpen, onAdvancedChange]);
 
   // Battle Sandbox state (seeded with starter battle #1 immediately ready)
   const [sandbox, setSandbox] = useState<SandboxConfig>(() =>
@@ -351,11 +454,13 @@ export const StageLabPanel: React.FC<{
   const activeStyleId: DioramaStyleLayerId =
     mode === 'sandbox' ? sandbox.styleLayer : styleId;
   const activeDuration =
-    mode === 'script' && scriptTimeline
-      ? scriptTimeline.totalDurationSec
-      : mode === 'sandbox'
-        ? sandboxPlan.spec.durationSec
-        : DEMO_DURATION_SEC;
+    mode === 'command'
+      ? compiledTac.durationSec
+      : mode === 'script' && scriptTimeline
+        ? scriptTimeline.totalDurationSec
+        : mode === 'sandbox'
+          ? sandboxPlan.spec.durationSec
+          : DEMO_DURATION_SEC;
 
   // Refs synced cleanly for the single rAF loop (zero WebGL teardown on slider/toggle)
   const stateRef = useRef({
@@ -380,6 +485,17 @@ export const StageLabPanel: React.FC<{
   };
 
   const localTRef = useRef<number>(0);
+  const lastTacOverlaySigRef = useRef<string>('');
+  const syncTacOverlayRef = useRef<(frame: EvaluatedTacFrame, cam: THREE.PerspectiveCamera) => void>(
+    () => {},
+  );
+  syncTacOverlayRef.current = (frame, cam) => {
+    const { snapshot, sig } = projectTacOverlaySnapshot(frame, cam);
+    if (sig !== lastTacOverlaySigRef.current) {
+      lastTacOverlaySigRef.current = sig;
+      setTacOverlay(snapshot);
+    }
+  };
 
   const sceneRef = useRef<{
     renderer: THREE.WebGLRenderer;
@@ -396,6 +512,7 @@ export const StageLabPanel: React.FC<{
     activeAsset: CatalogAssetHandle | null;
     runner: StageRunnerHandle | null;
     scriptRunner: SceneScriptRunnerHandle | null;
+    tacRunner: TacConsoleRunnerHandle | null;
     demoExtras: THREE.Group | null;
     demoHandles: CatalogAssetHandle[];
     sandboxRoot: THREE.Group | null;
@@ -431,6 +548,11 @@ export const StageLabPanel: React.FC<{
       cur.scene.remove(cur.scriptRunner.group);
       cur.scriptRunner.dispose();
       cur.scriptRunner = null;
+    }
+    if (cur.tacRunner) {
+      cur.scene.remove(cur.tacRunner.group);
+      cur.tacRunner.dispose();
+      cur.tacRunner = null;
     }
     cur.ground.visible = true;
     cur.grid.visible = true;
@@ -479,7 +601,7 @@ export const StageLabPanel: React.FC<{
       initMood.skyTopHex,
       initMood.skyMidHex,
       initMood.skyHorizonHex,
-      150,
+      190,
     );
     scene.add(skyDome.mesh);
 
@@ -487,7 +609,7 @@ export const StageLabPanel: React.FC<{
       42,
       (container.clientWidth || 640) / Math.max(1, container.clientHeight || 480),
       0.1,
-      240,
+      320,
     );
     camera.position.set(6, 4.2, 7.5);
 
@@ -506,7 +628,7 @@ export const StageLabPanel: React.FC<{
     scene.add(hemi);
     const sun = new THREE.DirectionalLight(initMood.keyHex, initMood.keyIntensity);
     sun.position.set(initMood.keyPos[0], initMood.keyPos[1], initMood.keyPos[2]);
-    configureShadowKeyLight(sun, 26, 1024);
+    configureShadowKeyLight(sun, 32, 1024);
     scene.add(sun);
     const fill = new THREE.DirectionalLight(0xa3c9e8, 0.55);
     fill.position.set(-10, 6, 9);
@@ -515,7 +637,7 @@ export const StageLabPanel: React.FC<{
     rim.position.set(initMood.rimPos[0], initMood.rimPos[1], initMood.rimPos[2]);
     scene.add(rim);
 
-    const groundGeo = new THREE.PlaneGeometry(72, 72);
+    const groundGeo = new THREE.PlaneGeometry(340, 340);
     const groundMat = new THREE.MeshStandardMaterial({
       color: initMood.groundTintHex,
       map: createProceduralGroundTexture('desert', 14),
@@ -546,6 +668,7 @@ export const StageLabPanel: React.FC<{
       activeAsset: null,
       runner: null,
       scriptRunner: null,
+      tacRunner: null,
       demoExtras: null,
       demoHandles: [],
       sandboxRoot: null,
@@ -558,13 +681,29 @@ export const StageLabPanel: React.FC<{
 
     const onResize = () => {
       if (!container) return;
-      const w = container.clientWidth || 640;
-      const h = Math.max(1, container.clientHeight || 480);
+      const w = container.clientWidth || 360;
+      const h = Math.max(1, container.clientHeight || 640);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      const cur = sceneRef.current;
+      if (cur && stateRef.current.mode === 'command' && cur.tacRunner && !stateRef.current.playing) {
+        const tf = cur.tacRunner.applyAt(localTRef.current, cur.camera, cur.scene, {
+          hemi: cur.hemi,
+          sun: cur.sun,
+          rim: cur.rim,
+          skyDome: cur.skyDome,
+          ground: cur.ground,
+        });
+        syncTacOverlayRef.current(tf, cur.camera);
+        cur.renderer.render(cur.scene, cur.camera);
+      }
     };
     window.addEventListener('resize', onResize);
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => onResize()) : null;
+    resizeObserver?.observe(container);
+    onResize();
 
     let rafId = 0;
     let lastMs = performance.now();
@@ -821,7 +960,24 @@ export const StageLabPanel: React.FC<{
       }
       const localT = localTRef.current;
 
-      if (st.mode === 'script' && cur.scriptRunner) {
+      if (st.mode === 'command' && cur.tacRunner) {
+        cur.controls.enabled = false;
+        const tf = cur.tacRunner.applyAt(localT, cur.camera, cur.scene, {
+          hemi: cur.hemi,
+          sun: cur.sun,
+          rim: cur.rim,
+          skyDome: cur.skyDome,
+          ground: cur.ground,
+        });
+        syncTacOverlayRef.current(tf, cur.camera);
+        if (st.playing) {
+          uiThrottle += dt;
+          if (uiThrottle > 0.05) {
+            uiThrottle = 0;
+            setScrubSec(localT);
+          }
+        }
+      } else if (st.mode === 'script' && cur.scriptRunner) {
         cur.controls.enabled = false;
         const sf = cur.scriptRunner.applyAt(localT, cur.camera, cur.scene, {
           hemi: cur.hemi,
@@ -938,6 +1094,7 @@ export const StageLabPanel: React.FC<{
       exportCancelRef.current?.();
       exportCancelRef.current = null;
       stepSandboxAtRef.current = null;
+      resizeObserver?.disconnect();
       window.removeEventListener('resize', onResize);
       const cur = sceneRef.current;
       if (cur) disposeActiveSceneObjects(cur);
@@ -952,6 +1109,7 @@ export const StageLabPanel: React.FC<{
 
   // Apply locked lighting mood + gradient sky dome + horizon-matched fog + procedural ground texture live
   useEffect(() => {
+    if (mode === 'command') return;
     const cur = sceneRef.current;
     if (!cur) return;
     const mood = LIGHTING_MOOD_PRESETS[lightingMood];
@@ -995,6 +1153,30 @@ export const StageLabPanel: React.FC<{
     disposeActiveSceneObjects(cur);
     setFlashAlphaUi(0);
     setHitStopUi(false);
+
+    if (mode === 'command') {
+      localTRef.current = 0;
+      setScrubSec(0);
+      cur.ground.visible = true;
+      cur.grid.visible = false;
+      const runner = createTacConsoleRunner(compiledTac);
+      cur.scene.add(runner.group);
+      cur.tacRunner = runner;
+      const firstTac = runner.applyAt(0, cur.camera, cur.scene, {
+        hemi: cur.hemi,
+        sun: cur.sun,
+        rim: cur.rim,
+        skyDome: cur.skyDome,
+        ground: cur.ground,
+      });
+      lastTacOverlaySigRef.current = '';
+      syncTacOverlayRef.current(firstTac, cur.camera);
+      cur.renderer.render(cur.scene, cur.camera);
+      return;
+    }
+
+    lastTacOverlaySigRef.current = '';
+    setTacOverlay(EMPTY_TAC_OVERLAY);
 
     if (mode === 'script' && scriptTimeline) {
       localTRef.current = 0;
@@ -1407,7 +1589,7 @@ export const StageLabPanel: React.FC<{
     const exHandle = prepareExplodedView(handle.group);
     explodedHandleRef.current = exHandle;
     if (explodeAmt > 0) applyExplodedView(exHandle, explodeAmt);
-  }, [mode, selectedId, blastDemo, monumentalAngle, styleId, camoPreset, blueCountry, redCountry, sandbox, sandboxPlan, scriptTimeline, importedGlbName]);
+  }, [mode, selectedId, blastDemo, monumentalAngle, styleId, camoPreset, blueCountry, redCountry, sandbox, sandboxPlan, scriptTimeline, compiledTac, importedGlbName]);
 
   // Live Explode 0-100% cutaway slider (zero scene teardown)
   useEffect(() => {
@@ -1504,13 +1686,36 @@ export const StageLabPanel: React.FC<{
     }
   };
 
+  const handleCompileAndRunTac = () => {
+    const res = compileTacDsl(tacText);
+    setCompiledTac(res);
+    setMode('command');
+    localTRef.current = 0;
+    setScrubSec(0);
+    setPlaying(true);
+  };
+
+  const handleLoadTacPreset = (presetId: string) => {
+    const preset = TAC_HERO_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    setActiveTacPresetId(preset.id);
+    setTacText(preset.script);
+    const res = compileTacDsl(preset.script);
+    setCompiledTac(res);
+    setMode('command');
+    localTRef.current = 0;
+    setScrubSec(0);
+    setPlaying(true);
+  };
+
   const handleDirectExportMp4 = async () => {
     const cur = sceneRef.current;
     if (!cur || exportState.active) return;
 
+    const isCommandMode = mode === 'command' && Boolean(cur.tacRunner && compiledTac);
     const isScriptMode = mode === 'script' && Boolean(cur.scriptRunner && scriptTimeline);
     const stepFn = stepSandboxAtRef.current;
-    if (!isScriptMode && (!stepFn || !cur.bakedSim)) return;
+    if (!isCommandMode && !isScriptMode && (!stepFn || !cur.bakedSim)) return;
 
     const prevPlaying = playing;
     const prevPixelRatio = cur.renderer.getPixelRatio();
@@ -1524,15 +1729,20 @@ export const StageLabPanel: React.FC<{
     const exportH = 1280;
     const fps = 30;
     const totalFrames = Math.max(1, Math.round(activeDuration * fps));
+    const activeTerrain = isCommandMode ? compiledTac.terrain : sandbox.terrain;
     const scenarioId: ScenarioId =
-      sandbox.terrain === 'ocean'
+      activeTerrain === 'ocean'
         ? 'hormuz'
-        : sandbox.terrain === 'snow_ridges'
+        : activeTerrain === 'snow_ridges'
           ? 'antarctica'
-          : sandbox.terrain === 'runway_tarmac'
+          : activeTerrain === 'runway_tarmac'
             ? 'city_skyline'
             : 'ladakh';
-    const exportTitle = isScriptMode ? scriptTimeline!.script.title : sandbox.title;
+    const exportTitle = isCommandMode
+      ? compiledTac.sceneId
+      : isScriptMode
+        ? scriptTimeline!.script.title
+        : sandbox.title;
 
     setPlaying(false);
     setExportState({ active: true, pct: 0, status: 'Preparing 9:16 MP4...' });
@@ -1544,8 +1754,19 @@ export const StageLabPanel: React.FC<{
       cur.camera.updateProjectionMatrix();
       let recT = 0;
 
+      // Composite 2D canvas bakes WebGL + FLIR filter + RADAR + CALLOUT + LOCK + LENS_SMEAR into MP4
+      let recordCanvas: HTMLCanvasElement = cur.renderer.domElement;
+      let compCtx: CanvasRenderingContext2D | null = null;
+      if (isCommandMode) {
+        const compCanvas = document.createElement('canvas');
+        compCanvas.width = exportW;
+        compCanvas.height = exportH;
+        compCtx = compCanvas.getContext('2d');
+        if (compCtx) recordCanvas = compCanvas;
+      }
+
       const { promise, cancel } = recordDeterministicClip({
-        canvas: cur.renderer.domElement,
+        canvas: recordCanvas,
         scenarioId,
         scenarioName: exportTitle,
         cameraMode: 'PAN_CLASH',
@@ -1553,6 +1774,41 @@ export const StageLabPanel: React.FC<{
         fps,
         totalFrames,
         stepAndRenderFrame: (fixedDt) => {
+          if (isCommandMode && cur.tacRunner) {
+            const f = cur.tacRunner.applyAt(recT, cur.camera, cur.scene, {
+              hemi: cur.hemi,
+              sun: cur.sun,
+              rim: cur.rim,
+              skyDome: cur.skyDome,
+              ground: cur.ground,
+            });
+            cur.renderer.render(cur.scene, cur.camera);
+            if (compCtx) {
+              const { snapshot } = projectTacOverlaySnapshot(f, cur.camera);
+              compCtx.save();
+              compCtx.clearRect(0, 0, exportW, exportH);
+              compCtx.filter = snapshot.isFlir
+                ? 'grayscale(1) contrast(1.48) brightness(1.06)'
+                : 'none';
+              compCtx.drawImage(cur.renderer.domElement, 0, 0, exportW, exportH);
+              compCtx.filter = 'none';
+              compCtx.restore();
+              drawTacOverlaysToCanvas(compCtx, exportW, exportH, snapshot);
+            }
+            recT += fixedDt;
+            return {
+              camX: Number(f.camera.pos.x.toFixed(2)),
+              camY: Number(f.camera.pos.y.toFixed(2)),
+              zoom: Number((44 / Math.max(18, f.camera.fov)).toFixed(2)),
+              blueAlive: f.unitList.filter((u) => u.team === 'blue' && u.alive).length,
+              redAlive: f.unitList.filter((u) => u.team === 'red' && u.alive).length,
+              projectiles: f.projectiles.length,
+              explosions: f.explosions.length,
+              sequencePhase: f.explosions.length > 0 ? 'ACT4_OBLITERATION' : 'ACT3_REENTRY',
+              heroCutscene: 'IDLE',
+              sfxCues: f.explosions.length > 0 ? ['explosion'] : undefined,
+            };
+          }
           if (isScriptMode && cur.scriptRunner) {
             const sf = cur.scriptRunner.applyAt(recT, cur.camera, cur.scene, {
               hemi: cur.hemi,
@@ -1633,7 +1889,15 @@ export const StageLabPanel: React.FC<{
       cur.renderer.setSize(prevW, prevH, false);
       cur.camera.aspect = prevAspect;
       cur.camera.updateProjectionMatrix();
-      if (isScriptMode && cur.scriptRunner) {
+      if (isCommandMode && cur.tacRunner) {
+        cur.tacRunner.applyAt(localTRef.current, cur.camera, cur.scene, {
+          hemi: cur.hemi,
+          sun: cur.sun,
+          rim: cur.rim,
+          skyDome: cur.skyDome,
+          ground: cur.ground,
+        });
+      } else if (isScriptMode && cur.scriptRunner) {
         cur.scriptRunner.applyAt(localTRef.current, cur.camera, cur.scene, {
           hemi: cur.hemi,
           sun: cur.sun,
@@ -1657,11 +1921,31 @@ export const StageLabPanel: React.FC<{
   };
 
   return (
-    <div className="flex flex-col w-full h-full bg-[#0b1117] text-slate-100 select-none overflow-hidden">
-      {/* Top Bar */}
+    <div
+      className={`flex flex-col w-full h-full bg-[#0b1117] text-slate-100 select-none ${
+        mode === 'command' ? 'overflow-y-auto lg:overflow-hidden' : 'overflow-hidden'
+      }`}
+    >
+      {/* Legacy Top Bar (hidden behind Advanced toggle by default) */}
+      {advancedOpen && (
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 bg-slate-950/90">
         <div className="flex items-center gap-2">
           <div className="inline-flex rounded border border-slate-700 overflow-hidden text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => {
+                setBlastDemo(false);
+                setMode('command');
+                setPlaying(true);
+              }}
+              className={`px-2.5 py-1 transition ${
+                mode === 'command'
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-slate-900 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              Command Console
+            </button>
             <button
               type="button"
               onClick={() => setMode('inspector')}
@@ -1865,7 +2149,7 @@ export const StageLabPanel: React.FC<{
                 Back to Sandbox
               </button>
             </>
-          ) : (
+          ) : mode === 'inspector' ? (
             <button
               type="button"
               onClick={() => setBlastDemo((v) => !v)}
@@ -1877,7 +2161,17 @@ export const StageLabPanel: React.FC<{
             >
               {blastDemo ? '■ Exit Blast Demo' : '▶ Test Blast Demo'}
             </button>
-          )}
+          ) : null}
+          <button
+            type="button"
+            onClick={() => {
+              setAdvancedOpen(false);
+              setMode('command');
+            }}
+            className="text-xs px-2.5 py-1 rounded bg-slate-800 border border-cyan-500/50 text-cyan-200 hover:bg-slate-700 font-semibold"
+          >
+            Hide Advanced
+          </button>
           {onClose && (
             <button
               type="button"
@@ -1889,9 +2183,10 @@ export const StageLabPanel: React.FC<{
           )}
         </div>
       </div>
+      )}
 
       {/* Universal Paste & Run JSON Drawer (StageSpec v1.0 / SandboxConfig / Manifest beats) */}
-      {mode === 'sandbox' && pasteOpen && (
+      {advancedOpen && mode === 'sandbox' && pasteOpen && (
         <div className="flex flex-col gap-2 px-3 py-2 border-b border-violet-500/30 bg-slate-950/95 text-xs">
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold text-violet-200">
@@ -1991,7 +2286,7 @@ export const StageLabPanel: React.FC<{
       )}
 
       {/* SceneScriptV2 Sequencer Drawer (3–12 JSON scenes stitched on 1 canvas) */}
-      {(mode === 'sandbox' || mode === 'script') && scriptOpen && (
+      {advancedOpen && (mode === 'sandbox' || mode === 'script') && scriptOpen && (
         <div className="flex flex-col gap-2 px-3 py-2 border-b border-fuchsia-500/35 bg-slate-950/95 text-xs">
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold text-fuchsia-200">
@@ -2076,7 +2371,7 @@ export const StageLabPanel: React.FC<{
       )}
 
       {/* Era Filter Bar (shared across Inspector & Sandbox asset picker) */}
-      {mode !== 'script' && (mode === 'sandbox' ? showBuilder : !blastDemo) && (
+      {advancedOpen && (mode === 'inspector' || mode === 'sandbox') && (mode === 'sandbox' ? showBuilder : !blastDemo) && (
         <div className="flex flex-wrap items-center gap-1 px-3 py-1.5 border-b border-slate-800 bg-slate-950/75 text-xs">
           <span className="text-[10px] uppercase tracking-wider text-slate-500 mr-1">
             Era
@@ -2103,7 +2398,7 @@ export const StageLabPanel: React.FC<{
       )}
 
       {/* Inspector Controls Strip */}
-      {mode === 'inspector' && (
+      {advancedOpen && mode === 'inspector' && (
         <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-slate-800 bg-slate-900/80 text-xs">
           <select
             value={styleId}
@@ -2248,7 +2543,7 @@ export const StageLabPanel: React.FC<{
       )}
 
       {/* Battle Sandbox Compact Builder Panel */}
-      {mode === 'sandbox' && showBuilder && (
+      {advancedOpen && mode === 'sandbox' && showBuilder && (
         <div className="flex flex-col gap-2 px-3 py-2 border-b border-slate-800 bg-slate-900/90 text-xs">
           {/* Row 1: Terrain, Skin, Doctrines, Duration */}
           <div className="flex flex-wrap items-center gap-2">
@@ -2558,204 +2853,473 @@ export const StageLabPanel: React.FC<{
         </div>
       )}
 
-      {/* Single Shared WebGL Viewport */}
-      <div className="relative flex-1 min-h-[300px] w-full overflow-hidden">
-        <div ref={mountRef} className="w-full h-full" />
-
-        {/* Tiny Battle Sim HUD: Blue vs Red alive + current phase + active shot cut */}
-        {mode === 'sandbox' && (
-          <div className="pointer-events-none absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
-            <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-sky-500/60 text-[10px] font-bold font-mono text-sky-300">
-              BLUE {hudStats.blueAlive}/{hudStats.blueTotal}
-            </span>
-            <span className="px-1.5 py-0.5 rounded bg-slate-950/90 border border-slate-700 text-[10px] font-bold text-slate-400">
-              VS
-            </span>
-            <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-rose-500/60 text-[10px] font-bold font-mono text-rose-300">
-              RED {hudStats.redAlive}/{hudStats.redTotal}
-            </span>
-            <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-amber-500/50 text-[10px] font-bold uppercase tracking-wider text-amber-200">
-              {hudStats.phase.replace(/_/g, ' ')}
-            </span>
-            <span className="px-2 py-0.5 rounded bg-slate-950/85 border border-cyan-500/50 text-[10px] font-bold uppercase tracking-wider text-cyan-200">
-              CAM · {activeShotLabel}
-            </span>
-            {hitStopUi && (
-              <span className="px-2 py-0.5 rounded bg-orange-600/90 border border-amber-300 text-[10px] font-bold uppercase tracking-wider text-white">
-                HIT-STOP
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* SceneScriptV2 Live HUD + Caption Overlay */}
-        {mode === 'script' && scriptTimeline && (
-          <>
-            <div className="pointer-events-none absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
-              <span className="px-2 py-0.5 rounded bg-fuchsia-950/90 border border-fuchsia-400/60 text-[10px] font-bold font-mono text-fuchsia-200">
-                SCENE {scriptHud.sceneIdx + 1}/{scriptHud.totalScenes || scriptTimeline.scenes.length}
-              </span>
-              <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-slate-700 text-[10px] font-mono text-slate-200">
-                {scriptHud.sceneId}
-              </span>
-              <span className="px-2 py-0.5 rounded bg-slate-950/85 border border-cyan-500/50 text-[10px] font-bold uppercase tracking-wider text-cyan-200">
-                {scriptHud.camMode} · FOV {Math.round(scriptHud.fov)}
-              </span>
-            </div>
-            {scriptHud.voText && (
+      {/* Main Stage: 9:16 3D Viewport (60% desktop / 62vh mobile) + Command Console Side Panel (40% desktop) */}
+      <div
+        className={
+          mode === 'command'
+            ? 'grid grid-cols-1 lg:grid-cols-[3fr_2fr] lg:flex-1 lg:min-h-0 lg:overflow-hidden'
+            : 'flex flex-1 min-h-0 flex-col overflow-hidden'
+        }
+      >
+        {/* Viewport Column */}
+        <div
+          className={`flex flex-col min-w-0 bg-[#060d14] ${
+            mode === 'command'
+              ? 'lg:h-full lg:min-h-0 overflow-hidden'
+              : 'flex-1 min-h-0 overflow-hidden'
+          }`}
+        >
+          <div
+            className={`relative w-full overflow-hidden flex items-center justify-center ${
+              mode === 'command'
+                ? 'min-h-[480px] h-[62vh] shrink-0 lg:min-h-0 lg:h-[78vh] lg:flex-1 p-2 lg:p-3'
+                : 'flex-1 min-h-[260px]'
+            }`}
+          >
+            <div
+              className={
+                mode === 'command'
+                  ? 'relative h-full lg:h-[78vh] max-h-full max-w-full aspect-[9/16] overflow-hidden rounded border border-slate-700/80 bg-black'
+                  : 'relative w-full h-full overflow-hidden'
+              }
+            >
               <div
-                className={`pointer-events-none absolute inset-x-4 flex justify-center ${
-                  scriptHud.captionPos === 'top'
-                    ? 'top-12'
-                    : scriptHud.captionPos === 'center'
-                      ? 'top-1/2 -translate-y-1/2'
-                      : 'bottom-6'
-                }`}
-              >
-                <span className="max-w-md rounded bg-black/75 border border-white/15 px-3 py-1 text-center text-xs font-semibold text-white">
-                  {scriptHud.voText}
+                ref={mountRef}
+                className="w-full h-full"
+                style={
+                  mode === 'command' && tacOverlay.isFlir
+                    ? { filter: 'grayscale(1) contrast(1.48) brightness(1.06)' }
+                    : undefined
+                }
+              />
+              {mode === 'command' && <TacCutsceneOverlay snapshot={tacOverlay} />}
+            </div>
+
+            {/* Legacy Sandbox HUD (only in Advanced / Sandbox mode) */}
+            {advancedOpen && mode === 'sandbox' && (
+              <div className="pointer-events-none absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
+                <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-sky-500/60 text-[10px] font-bold font-mono text-sky-300">
+                  BLUE {hudStats.blueAlive}/{hudStats.blueTotal}
                 </span>
+                <span className="px-1.5 py-0.5 rounded bg-slate-950/90 border border-slate-700 text-[10px] font-bold text-slate-400">
+                  VS
+                </span>
+                <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-rose-500/60 text-[10px] font-bold font-mono text-rose-300">
+                  RED {hudStats.redAlive}/{hudStats.redTotal}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-amber-500/50 text-[10px] font-bold uppercase tracking-wider text-amber-200">
+                  {hudStats.phase.replace(/_/g, ' ')}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-slate-950/85 border border-cyan-500/50 text-[10px] font-bold uppercase tracking-wider text-cyan-200">
+                  CAM · {activeShotLabel}
+                </span>
+                {hitStopUi && (
+                  <span className="px-2 py-0.5 rounded bg-orange-600/90 border border-amber-300 text-[10px] font-bold uppercase tracking-wider text-white">
+                    HIT-STOP
+                  </span>
+                )}
               </div>
             )}
-            {scriptHud.flashAlpha > 0.01 && (
+
+            {/* Legacy SceneScriptV2 Live HUD + Caption Overlay (only in Advanced / Script mode) */}
+            {advancedOpen && mode === 'script' && scriptTimeline && (
+              <>
+                <div className="pointer-events-none absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
+                  <span className="px-2 py-0.5 rounded bg-fuchsia-950/90 border border-fuchsia-400/60 text-[10px] font-bold font-mono text-fuchsia-200">
+                    SCENE {scriptHud.sceneIdx + 1}/{scriptHud.totalScenes || scriptTimeline.scenes.length}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-slate-700 text-[10px] font-mono text-slate-200">
+                    {scriptHud.sceneId}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-slate-950/85 border border-cyan-500/50 text-[10px] font-bold uppercase tracking-wider text-cyan-200">
+                    {scriptHud.camMode} · FOV {Math.round(scriptHud.fov)}
+                  </span>
+                </div>
+                {scriptHud.voText && (
+                  <div
+                    className={`pointer-events-none absolute inset-x-4 flex justify-center ${
+                      scriptHud.captionPos === 'top'
+                        ? 'top-12'
+                        : scriptHud.captionPos === 'center'
+                          ? 'top-1/2 -translate-y-1/2'
+                          : 'bottom-6'
+                    }`}
+                  >
+                    <span className="max-w-md rounded bg-black/75 border border-white/15 px-3 py-1 text-center text-xs font-semibold text-white">
+                      {scriptHud.voText}
+                    </span>
+                  </div>
+                )}
+                {scriptHud.flashAlpha > 0.01 && (
+                  <div
+                    className="pointer-events-none absolute inset-0 bg-amber-100"
+                    style={{ opacity: Math.min(0.6, scriptHud.flashAlpha) }}
+                  />
+                )}
+              </>
+            )}
+
+            {/* Deterministic Impact Flash Overlay (Sandbox) */}
+            {advancedOpen && mode === 'sandbox' && flashAlphaUi > 0.01 && (
               <div
                 className="pointer-events-none absolute inset-0 bg-amber-100"
-                style={{ opacity: Math.min(0.6, scriptHud.flashAlpha) }}
+                style={{ opacity: Math.min(0.6, flashAlphaUi) }}
               />
             )}
-          </>
-        )}
 
-        {/* Deterministic Impact Flash Overlay */}
-        {mode === 'sandbox' && flashAlphaUi > 0.01 && (
-          <div
-            className="pointer-events-none absolute inset-0 bg-amber-100"
-            style={{ opacity: Math.min(0.6, flashAlphaUi) }}
-          />
-        )}
-
-        {/* YouTube Shorts Safe Zone Overlay (top 10%, bottom 22%, right 14%) */}
-        {showSafeZone && (
-          <div className="pointer-events-none absolute inset-0 z-20">
-            <div className="absolute inset-x-0 top-0 h-[10%] border-b border-dashed border-rose-400/75 bg-rose-500/10 flex items-end justify-center pb-0.5">
-              <span className="font-mono text-[9px] font-semibold text-rose-300/90">
-                YT TOP HUD (10%)
-              </span>
-            </div>
-            <div className="absolute inset-x-0 bottom-0 h-[22%] border-t border-dashed border-rose-400/75 bg-rose-500/10 flex items-start justify-center pt-1">
-              <span className="font-mono text-[9px] font-semibold text-rose-300/90">
-                YT CAPTIONS &amp; TITLE (22%)
-              </span>
-            </div>
-            <div className="absolute top-[10%] right-0 bottom-[22%] w-[14%] border-l border-dashed border-rose-400/75 bg-rose-500/10 flex items-center justify-center">
-              <span className="-rotate-90 font-mono text-[9px] font-semibold whitespace-nowrap text-rose-300/90">
-                LIKE / SHARE (14%)
-              </span>
-            </div>
-            <div className="absolute top-[10%] right-[14%] bottom-[22%] left-0 border border-dashed border-cyan-300/55">
-              <span className="absolute bottom-1 left-1.5 font-mono text-[9px] text-cyan-200/80">
-                CLEAR ACTION ZONE
-              </span>
-            </div>
+            {/* YouTube Shorts Safe Zone Overlay (only in Advanced mode) */}
+            {advancedOpen && showSafeZone && (
+              <div className="pointer-events-none absolute inset-0 z-20">
+                <div className="absolute inset-x-0 top-0 h-[10%] border-b border-dashed border-rose-400/75 bg-rose-500/10 flex items-end justify-center pb-0.5">
+                  <span className="font-mono text-[9px] font-semibold text-rose-300/90">
+                    YT TOP HUD (10%)
+                  </span>
+                </div>
+                <div className="absolute inset-x-0 bottom-0 h-[22%] border-t border-dashed border-rose-400/75 bg-rose-500/10 flex items-start justify-center pt-1">
+                  <span className="font-mono text-[9px] font-semibold text-rose-300/90">
+                    YT CAPTIONS &amp; TITLE (22%)
+                  </span>
+                </div>
+                <div className="absolute top-[10%] right-0 bottom-[22%] w-[14%] border-l border-dashed border-rose-400/75 bg-rose-500/10 flex items-center justify-center">
+                  <span className="-rotate-90 font-mono text-[9px] font-semibold whitespace-nowrap text-rose-300/90">
+                    LIKE / SHARE (14%)
+                  </span>
+                </div>
+                <div className="absolute top-[10%] right-[14%] bottom-[22%] left-0 border border-dashed border-cyan-300/55">
+                  <span className="absolute bottom-1 left-1.5 font-mono text-[9px] text-cyan-200/80">
+                    CLEAR ACTION ZONE
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
-        )}
-      </div>
 
-      {/* Bottom Camera Cut Director + Timeline (Sandbox / SceneScript) OR Blast Demo Scrub */}
-      {(mode === 'sandbox' || mode === 'script' || blastDemo) && (
-        <div className="flex flex-col gap-1.5 px-3 py-2 border-t border-slate-800 bg-slate-950 text-xs">
-          {mode === 'sandbox' && (
-            <div className="flex flex-wrap items-center gap-1">
-              <span className="text-[10px] uppercase tracking-wider text-slate-500 mr-1">
-                Shot
-              </span>
-              {CAMERA_PRESET_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setCameraPreset(opt.id)}
-                  className={`px-2 py-0.5 rounded border text-[11px] font-medium transition ${
-                    cameraPreset === opt.id
-                      ? 'bg-amber-500/25 text-amber-200 border-amber-400/70'
-                      : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => setPlaying((p) => !p)}
-              className="px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold"
-            >
-              {playing ? 'Pause' : 'Play'}
-            </button>
-
-            <div className="relative flex-1 flex items-center">
-              {mode === 'sandbox' && (
-                <div className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-2.5 rounded overflow-hidden flex opacity-80">
-                  {sandboxPlan.shots.map((s) => {
-                    const widthPct =
-                      ((s.endSec - s.startSec) / Math.max(0.1, activeDuration)) * 100;
-                    return (
-                      <div
-                        key={s.id}
-                        title={`${s.label} (${s.startSec}s–${s.endSec}s)`}
-                        style={{ width: `${widthPct}%` }}
-                        className={`h-full border-r border-slate-950/80 ${beatColors[s.id] ?? 'bg-slate-700'}`}
-                      />
-                    );
-                  })}
-                </div>
-              )}
-              {mode === 'script' && scriptTimeline && (
-                <div className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-2.5 rounded overflow-hidden flex opacity-85">
-                  {scriptTimeline.scenes.map((s, idx) => {
-                    const widthPct =
-                      (s.durationSec / Math.max(0.1, activeDuration)) * 100;
-                    const palette = [
-                      'bg-fuchsia-500/55',
-                      'bg-cyan-500/55',
-                      'bg-amber-500/55',
-                      'bg-emerald-500/55',
-                    ];
-                    return (
-                      <div
-                        key={s.id}
-                        title={`${s.id} (${s.startSec.toFixed(1)}s–${s.endSec.toFixed(1)}s)`}
-                        style={{ width: `${widthPct}%` }}
-                        className={`h-full border-r border-slate-950/80 ${palette[idx % palette.length]}`}
-                      />
-                    );
-                  })}
-                </div>
-              )}
+          {/* Command Console Timeline Bar (Play/Pause + 0..durationSec scrubber, NO 12s cap) */}
+          {mode === 'command' && (
+            <div className="flex items-center gap-3 px-3 py-2 border-t border-slate-800 bg-slate-950 text-xs shrink-0">
+              <button
+                type="button"
+                onClick={() => setPlaying((p) => !p)}
+                className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold shrink-0"
+              >
+                {playing ? 'Pause' : 'Play'}
+              </button>
               <input
                 type="range"
                 min={0}
-                max={activeDuration}
+                max={compiledTac.durationSec}
                 step={0.05}
-                value={Math.min(activeDuration, scrubSec)}
+                value={Math.min(compiledTac.durationSec, scrubSec)}
                 onChange={(e) => {
                   const val = parseFloat(e.target.value);
                   setPlaying(false);
                   localTRef.current = val;
                   setScrubSec(val);
                 }}
-                className="relative z-10 w-full accent-cyan-400 bg-transparent"
+                aria-label="Command Console timeline scrubber"
+                className="flex-1 accent-cyan-400 cursor-pointer"
               />
+              <span className="w-24 text-right font-mono text-slate-300 tabular-nums shrink-0">
+                {scrubSec.toFixed(1)}s / {compiledTac.durationSec.toFixed(1)}s
+              </span>
+            </div>
+          )}
+
+          {/* Legacy Bottom Camera Cut Director + Timeline (Sandbox / SceneScript / Blast Demo) */}
+          {advancedOpen && (mode === 'sandbox' || mode === 'script' || blastDemo) && (
+            <div className="flex flex-col gap-1.5 px-3 py-2 border-t border-slate-800 bg-slate-950 text-xs">
+              {mode === 'sandbox' && (
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-500 mr-1">
+                    Shot
+                  </span>
+                  {CAMERA_PRESET_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setCameraPreset(opt.id)}
+                      className={`px-2 py-0.5 rounded border text-[11px] font-medium transition ${
+                        cameraPreset === opt.id
+                          ? 'bg-amber-500/25 text-amber-200 border-amber-400/70'
+                          : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setPlaying((p) => !p)}
+                  className="px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold"
+                >
+                  {playing ? 'Pause' : 'Play'}
+                </button>
+
+                <div className="relative flex-1 flex items-center">
+                  {mode === 'sandbox' && (
+                    <div className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-2.5 rounded overflow-hidden flex opacity-80">
+                      {sandboxPlan.shots.map((s) => {
+                        const widthPct =
+                          ((s.endSec - s.startSec) / Math.max(0.1, activeDuration)) * 100;
+                        return (
+                          <div
+                            key={s.id}
+                            title={`${s.label} (${s.startSec}s–${s.endSec}s)`}
+                            style={{ width: `${widthPct}%` }}
+                            className={`h-full border-r border-slate-950/80 ${beatColors[s.id] ?? 'bg-slate-700'}`}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+                  {mode === 'script' && scriptTimeline && (
+                    <div className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-2.5 rounded overflow-hidden flex opacity-85">
+                      {scriptTimeline.scenes.map((s, idx) => {
+                        const widthPct =
+                          (s.durationSec / Math.max(0.1, activeDuration)) * 100;
+                        const palette = [
+                          'bg-fuchsia-500/55',
+                          'bg-cyan-500/55',
+                          'bg-amber-500/55',
+                          'bg-emerald-500/55',
+                        ];
+                        return (
+                          <div
+                            key={s.id}
+                            title={`${s.id} (${s.startSec.toFixed(1)}s–${s.endSec.toFixed(1)}s)`}
+                            style={{ width: `${widthPct}%` }}
+                            className={`h-full border-r border-slate-950/80 ${palette[idx % palette.length]}`}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+                  <input
+                    type="range"
+                    min={0}
+                    max={activeDuration}
+                    step={0.05}
+                    value={Math.min(activeDuration, scrubSec)}
+                    onChange={(e) => {
+                      const val = parseFloat(e.target.value);
+                      setPlaying(false);
+                      localTRef.current = val;
+                      setScrubSec(val);
+                    }}
+                    className="relative z-10 w-full accent-cyan-400 bg-transparent"
+                  />
+                </div>
+
+                <span className="w-20 text-right font-mono text-slate-300">
+                  {scrubSec.toFixed(1)}s / {activeDuration.toFixed(1)}s
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Minimal Command Console Side Panel (40% desktop, scrollable below on mobile) */}
+        {mode === 'command' && (
+          <div className="flex flex-col gap-2.5 w-full lg:h-full lg:min-h-0 border-t lg:border-t-0 lg:border-l border-slate-800 bg-slate-950/95 p-3 lg:overflow-y-auto">
+            <div className="flex items-center justify-between gap-2 shrink-0">
+              <span className="text-xs font-semibold tracking-wide text-slate-200">
+                Command Console
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMobileScriptOpen((v) => !v)}
+                  className="lg:hidden px-2.5 py-1 rounded text-xs font-semibold border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800"
+                >
+                  {mobileScriptOpen ? 'Hide Script' : 'Edit Script'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const json = buildTacSfxCuesJson(compiledTac);
+                    const done = (ok: boolean) => {
+                      setSfxCopyStatus(ok ? 'copied' : 'error');
+                      window.setTimeout(() => setSfxCopyStatus('idle'), 1800);
+                    };
+                    if (navigator.clipboard?.writeText) {
+                      navigator.clipboard.writeText(json).then(
+                        () => done(true),
+                        () => {
+                          try {
+                            const ta = document.createElement('textarea');
+                            ta.value = json;
+                            ta.style.position = 'fixed';
+                            ta.style.opacity = '0';
+                            document.body.appendChild(ta);
+                            ta.select();
+                            const ok = document.execCommand('copy');
+                            document.body.removeChild(ta);
+                            done(ok);
+                          } catch {
+                            done(false);
+                          }
+                        },
+                      );
+                    } else {
+                      try {
+                        const ta = document.createElement('textarea');
+                        ta.value = json;
+                        ta.style.position = 'fixed';
+                        ta.style.opacity = '0';
+                        document.body.appendChild(ta);
+                        ta.select();
+                        const ok = document.execCommand('copy');
+                        document.body.removeChild(ta);
+                        done(ok);
+                      } catch {
+                        done(false);
+                      }
+                    }
+                  }}
+                  title="Copy timestamped SFX cues JSON (fire, impact, explode, crash)"
+                  className={`px-2 py-1 rounded text-[11px] font-semibold border transition ${
+                    sfxCopyStatus === 'copied'
+                      ? 'bg-emerald-700/80 text-emerald-100 border-emerald-400'
+                      : sfxCopyStatus === 'error'
+                        ? 'bg-rose-900/80 text-rose-100 border-rose-500'
+                        : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800 hover:text-white'
+                  }`}
+                >
+                  {sfxCopyStatus === 'copied'
+                    ? 'Copied!'
+                    : sfxCopyStatus === 'error'
+                      ? 'Copy Failed'
+                      : 'Copy SFX Cues'}
+                </button>
+                <button
+                  type="button"
+                  onClick={exportState.active ? () => exportCancelRef.current?.() : handleDirectExportMp4}
+                  className={`px-2.5 py-1 rounded text-xs font-semibold border transition ${
+                    exportState.active
+                      ? 'bg-amber-600 hover:bg-amber-500 text-white border-amber-400'
+                      : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
+                  }`}
+                >
+                  {exportState.active ? `Cancel (${exportState.pct}%)` : 'Export MP4'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                  className={`px-2.5 py-1 rounded text-xs font-semibold border transition ${
+                    advancedOpen
+                      ? 'bg-cyan-700 text-white border-cyan-400'
+                      : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  Advanced
+                </button>
+              </div>
             </div>
 
-            <span className="w-20 text-right font-mono text-slate-300">
-              {scrubSec.toFixed(1)}s / {activeDuration.toFixed(1)}s
-            </span>
+            {exportState.status && (
+              <div className="text-[11px] font-mono text-emerald-300 shrink-0">
+                {exportState.status}
+              </div>
+            )}
+
+            {/* 6 One-Tap Hero Preset Buttons */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-2 xl:grid-cols-3 gap-1.5 shrink-0">
+              {TAC_HERO_PRESETS.map((preset) => {
+                const isActive = activeTacPresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleLoadTacPreset(preset.id)}
+                    className={`px-2 py-1.5 rounded text-[11px] font-semibold border transition text-center truncate ${
+                      isActive
+                        ? 'bg-cyan-600/30 text-cyan-100 border-cyan-400/80'
+                        : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800 hover:text-white'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <textarea
+              value={tacText}
+              onChange={(e) => {
+                setTacText(e.target.value);
+                setActiveTacPresetId(null);
+              }}
+              rows={13}
+              spellCheck={false}
+              aria-label="TAC-DSL Command Script"
+              className={`${
+                mobileScriptOpen ? 'block' : 'hidden lg:block'
+              } w-full lg:flex-1 min-h-[200px] max-h-[42vh] lg:max-h-none overflow-y-auto rounded border border-slate-700 bg-black/80 p-2.5 font-mono text-[11px] leading-relaxed text-slate-100 outline-none focus:border-cyan-400 resize-y`}
+            />
+
+            <button
+              type="button"
+              onClick={handleCompileAndRunTac}
+              className="w-full py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold transition shrink-0"
+            >
+              Compile &amp; Run
+            </button>
+
+            {(compiledTac.errors.length > 0 || compiledTac.warnings.length > 0) && (
+              <div className="flex flex-col gap-1 max-h-28 overflow-y-auto rounded border border-slate-800 bg-black/60 p-2 text-[11px] font-mono">
+                {compiledTac.errors.map((err, idx) => (
+                  <div key={`err_${idx}`} className="text-rose-300">
+                    ERR L{err.line}: {err.message}
+                  </div>
+                ))}
+                {compiledTac.warnings.map((warn, idx) => (
+                  <div key={`warn_${idx}`} className="text-amber-300">
+                    WARN L{warn.line}: {warn.message}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-col gap-1 rounded border border-slate-800 bg-black/50 p-2 text-[11px] font-mono">
+              <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                Derived Impacts ({compiledTac.derivedImpacts.length})
+              </div>
+              {compiledTac.derivedImpacts.length === 0 ? (
+                <div className="text-slate-500">No FIRE orders in script.</div>
+              ) : (
+                <div className="flex flex-col gap-1 max-h-36 overflow-y-auto">
+                  {compiledTac.derivedImpacts.map((imp) => (
+                    <button
+                      key={imp.id}
+                      type="button"
+                      onClick={() => {
+                        setPlaying(false);
+                        localTRef.current = imp.tFire;
+                        setScrubSec(imp.tFire);
+                      }}
+                      className="flex items-center justify-between gap-2 text-left rounded px-1.5 py-0.5 hover:bg-slate-800/80 text-slate-200"
+                    >
+                      <span className="text-cyan-300 font-semibold">
+                        {imp.attackerId} -&gt; {imp.targetId}
+                      </span>
+                      <span className="text-amber-200 tabular-nums">
+                        {imp.tFire.toFixed(2)}s -&gt; {imp.tImpact.toFixed(2)}s
+                      </span>
+                      <span className="text-slate-400 tabular-nums">
+                        {imp.distance.toFixed(1)}m
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 };
