@@ -12,7 +12,7 @@ import type { Faction, FactionTheme } from './types';
  *
  * Pure f(t) deterministic Canvas2D decal generator reusing `src/sim/factionFlags.ts`
  * and `src/sim/factionThemes.ts`. Zero Math.random(), polygonOffset: true on every
- * surface decal (zero z-fighting), clean dispose(), and live country swapping.
+ * flush hull-side decal (zero floating poles, zero z-fighting), clean dispose().
  */
 
 export type FlagDecalDomain =
@@ -105,177 +105,12 @@ export function resolveFlagColorsHex(
   };
 }
 
-/** Deterministic pseudo-noise helper in [0, 1) — zero Math.random(). */
-function detNoise01(seed: number): number {
-  const s = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
-  return s - Math.floor(s);
-}
-
-/**
- * Deterministic battle-worn weathering pass for active combat unit flags/roundels:
- *  - Darkens & desaturates colors (~13% grittier)
- *  - Adds subtle scuff/grime streaks & edge wear alpha
- *  - Cuts a tiny frayed notch on the trailing fly edge (flags only)
- */
-function applyBattleWornPass(
-  ctx: CanvasRenderingContext2D,
-  width: number,
-  height: number,
-  cutTrailingEdge: boolean,
-  seed: number,
-): void {
-  // 1) Desaturate & darken ~12-15% using a muted dust/soot wash
-  ctx.save();
-  ctx.globalCompositeOperation = 'source-atop';
-  ctx.fillStyle = 'rgba(28, 30, 26, 0.24)';
-  ctx.fillRect(0, 0, width, height);
-
-  // Subtle gritty diagonal scuff streaks (deterministic)
-  for (let i = 0; i < 6; i++) {
-    const x0 = detNoise01(seed + i * 3.1) * width;
-    const y0 = detNoise01(seed + i * 7.4) * height;
-    const len = 14 + detNoise01(seed + i * 11.7) * 34;
-    const ang = -0.35 + detNoise01(seed + i * 5.3) * 0.7;
-    ctx.strokeStyle = i % 2 === 0 ? 'rgba(18, 16, 12, 0.16)' : 'rgba(196, 184, 158, 0.12)';
-    ctx.lineWidth = 1.4 + detNoise01(seed + i * 2.9) * 2.0;
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.lineTo(x0 + Math.cos(ang) * len, y0 + Math.sin(ang) * len);
-    ctx.stroke();
-  }
-
-  // Slight soot vignette on lower/fly edges
-  const grad = ctx.createLinearGradient(0, 0, width, height);
-  grad.addColorStop(0, 'rgba(0,0,0,0)');
-  grad.addColorStop(0.7, 'rgba(20,18,14,0.08)');
-  grad.addColorStop(1, 'rgba(12,10,8,0.22)');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, width, height);
-  ctx.restore();
-
-  // 2) Subtle frayed trailing-edge notch & micro tear alpha cutouts
-  if (cutTrailingEdge) {
-    ctx.save();
-    ctx.globalCompositeOperation = 'destination-out';
-    // Small triangular frayed notch on fly edge (x = width)
-    const notchY = height * (0.28 + detNoise01(seed + 19.3) * 0.42);
-    const notchDepth = width * (0.055 + detNoise01(seed + 23.7) * 0.045);
-    const notchHalfH = height * (0.08 + detNoise01(seed + 29.1) * 0.05);
-    ctx.beginPath();
-    ctx.moveTo(width + 2, notchY - notchHalfH);
-    ctx.lineTo(width - notchDepth, notchY);
-    ctx.lineTo(width + 2, notchY + notchHalfH);
-    ctx.closePath();
-    ctx.fill();
-
-    // Two tiny edge nibbles along trailing edge
-    const nibbleY = height * (0.12 + detNoise01(seed + 37.9) * 0.14);
-    ctx.beginPath();
-    ctx.moveTo(width + 1, nibbleY - height * 0.035);
-    ctx.lineTo(width - width * 0.038, nibbleY);
-    ctx.lineTo(width + 1, nibbleY + height * 0.03);
-    ctx.closePath();
-    ctx.fill();
-
-    const nibbleY2 = height * (0.76 + detNoise01(seed + 41.2) * 0.14);
-    ctx.beginPath();
-    ctx.moveTo(width + 1, nibbleY2 - height * 0.03);
-    ctx.lineTo(width - width * 0.044, nibbleY2);
-    ctx.lineTo(width + 1, nibbleY2 + height * 0.035);
-    ctx.closePath();
-    ctx.fill();
-
-    // Tiny scuff alpha pinhole near outer edge
-    const px = width * (0.76 + detNoise01(seed + 53.1) * 0.14);
-    const py = height * (0.25 + detNoise01(seed + 59.4) * 0.5);
-    ctx.beginPath();
-    ctx.arc(px, py, Math.max(1.2, height * 0.018), 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-}
-
-export type FlagWhitelistClass =
-  | 'none'
-  | 'unit_vehicle'
-  | 'unit_air'
-  | 'unit_sea'
-  | 'infantry'
-  | 'structure_hq';
-
-const STATIC_OBSTACLE_RE =
-  /sandbag|hedgehog|dragon|teeth|barricade|barrier|crate|ammo_box|pallet|crater|berm|wire|concertina|barbed|rubble|debris|boulder|rock|cliff|mesa|tree|bush|hedge|stump|fence|pillar|utility_pole|lamp|sign|buoy|mine|oil_drum|drum|barrel|pipe|cable|chiller|cooling|megapack|battery|generator|container|jersey|bollard|tire|dune|drift|trench|foxhole|roadblock|wreck|culvert|dock|pier|blast_wall|gate/;
-
-const STATIONED_STRUCTURE_RE =
-  /bunker|casemate|hq|command|radar|dome|shelter|tower|pillbox|blockhouse|converter_hall|datacenter|data_center|hangar|silo|helipad|deflector|winch|tobruk|emplacement|flak|substation|reactor/;
-
-const AIR_VEHICLE_RE =
-  /jet|fighter|bomber|biplane|heli|chopper|uav|drone_fixed|dropship|aircraft|plane|awacs|tanker_air|vtols?|osprey/;
-
-/**
- * Strict flag & emblem whitelist:
- *  - Static obstacles -> 'none' (ZERO flags, ZERO poles, ZERO health bars)
- *  - Active military hardware -> ONE subtle identifier ('unit_vehicle' / 'unit_air' / 'unit_sea')
- *  - Stationed defensive structures -> 'structure_hq' (ONE small flat painted wall/roof emblem)
- *  - Humanoid silhouettes -> 'infantry' (tiny shoulder patch emblem only)
- */
-export function classifyFlagWhitelist(
-  catalogId: string,
-  domain: FlagDecalDomain,
-): FlagWhitelistClass {
-  const id = catalogId.toLowerCase();
-
-  if (domain === 'infantry') return 'infantry';
-
-  // Explicit static obstacles ALWAYS return 'none' first (even if inside ai_grid or obstacles_props)
-  if (STATIC_OBSTACLE_RE.test(id)) {
-    // Allow fortified defensive emplacements / bunkers / halls even when named with "wall"/"gate" only if explicitly HQ/bunker
-    if (!/bunker|casemate|hq|command|radar|dome|shelter|pillbox|blockhouse|converter_hall|datacenter/.test(id)) {
-      return 'none';
-    }
-  }
-
-  // Stationed defensive structures / HQ / radar domes
-  if (
-    domain === 'interiors_hq' ||
-    domain === 'ai_grid' ||
-    STATIONED_STRUCTURE_RE.test(id)
-  ) {
-    // Keep mobile SAM/TEL trucks or walkers as active units, not buildings
-    if (/(tel|truck|vehicle|walker|carrier|ugv|halftrack|tank|ifv|spaag|pantsir|himars|s400|patriot)/.test(id) && !/emplacement|flak|tobruk|dome|radar_dish/.test(id)) {
-      return 'unit_vehicle';
-    }
-    return 'structure_hq';
-  }
-
-  if (domain === 'obstacles_props') {
-    return 'none';
-  }
-
-  if (domain === 'air') {
-    return AIR_VEHICLE_RE.test(id) || !STATIONED_STRUCTURE_RE.test(id)
-      ? 'unit_air'
-      : 'structure_hq';
-  }
-
-  if (domain === 'sea') {
-    return 'unit_sea';
-  }
-
-  if (domain === 'space') {
-    return /station|satellite|core|relay|array/.test(id) ? 'structure_hq' : 'unit_air';
-  }
-
-  return 'unit_vehicle';
-}
-
-/** Paint a rectangular country/faction flag onto a CanvasTexture (clean or battle-worn). */
+/** Paint a crisp rectangular country/faction flag onto a CanvasTexture. */
 export function createFlagTexture(
   theme: FactionTheme,
   side: Faction = 'blue',
   width = 160,
   height = 104,
-  opts?: { battleWorn?: boolean; seed?: number },
 ): THREE.CanvasTexture | null {
   if (typeof document === 'undefined') return null;
   const canvas = document.createElement('canvas');
@@ -284,9 +119,32 @@ export function createFlagTexture(
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
   drawStaticFlagRect(ctx, theme, 0, 0, width, height, side);
-  if (opts?.battleWorn) {
-    applyBattleWornPass(ctx, width, height, true, opts.seed ?? 17);
-  }
+  // Subtle battle-worn weathering: slight tear-off along the fly edge + grime scuffs
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.beginPath();
+  ctx.moveTo(width, 0);
+  ctx.lineTo(width - width * 0.06, height * 0.14);
+  ctx.lineTo(width - width * 0.02, height * 0.28);
+  ctx.lineTo(width - width * 0.08, height * 0.44);
+  ctx.lineTo(width - width * 0.03, height * 0.62);
+  ctx.lineTo(width - width * 0.07, height * 0.80);
+  ctx.lineTo(width - width * 0.02, height);
+  ctx.lineTo(width + 2, height);
+  ctx.lineTo(width + 2, 0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.globalCompositeOperation = 'source-atop';
+  const grimeGrad = ctx.createLinearGradient(0, 0, width, height);
+  grimeGrad.addColorStop(0, 'rgba(18, 16, 12, 0.18)');
+  grimeGrad.addColorStop(0.55, 'rgba(18, 16, 12, 0.04)');
+  grimeGrad.addColorStop(1, 'rgba(18, 14, 10, 0.28)');
+  ctx.fillStyle = grimeGrad;
+  ctx.fillRect(0, 0, width, height);
+  // Subtle crease shading
+  ctx.fillStyle = 'rgba(0,0,0,0.08)';
+  ctx.fillRect(width * 0.34, 0, width * 0.06, height);
+  ctx.fillRect(width * 0.68, 0, width * 0.05, height);
+  ctx.globalCompositeOperation = 'source-over';
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
@@ -298,7 +156,6 @@ export function createRoundelTexture(
   theme: FactionTheme,
   side: Faction = 'blue',
   size = 128,
-  opts?: { battleWorn?: boolean; seed?: number },
 ): THREE.CanvasTexture | null {
   if (typeof document === 'undefined') return null;
   const canvas = document.createElement('canvas');
@@ -306,6 +163,7 @@ export function createRoundelTexture(
   canvas.height = size;
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
+  ctx.clearRect(0, 0, size, size);
 
   const desc = getFlagDescriptorForTheme(theme);
   const outer = desc?.colors[0] ?? theme.primary;
@@ -314,9 +172,6 @@ export function createRoundelTexture(
   const cx = size * 0.5;
   const cy = size * 0.5;
   const rOuter = size * 0.44;
-
-  // Explicitly clear canvas so roundel corners stay 100% transparent (never black square pads)
-  ctx.clearRect(0, 0, size, size);
 
   // Cel-ink outline ring
   ctx.fillStyle = '#0b1117';
@@ -346,10 +201,6 @@ export function createRoundelTexture(
     ctx.beginPath();
     ctx.arc(cx, cy, rOuter * 0.52, 0, Math.PI * 2);
     ctx.stroke();
-  }
-
-  if (opts?.battleWorn) {
-    applyBattleWornPass(ctx, size, size, false, opts.seed ?? 31);
   }
 
   const tex = new THREE.CanvasTexture(canvas);
@@ -386,25 +237,12 @@ export function createHullNumberTexture(
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.flipY = true;
-  tex.wrapS = THREE.ClampToEdgeWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.needsUpdate = true;
   return tex;
 }
 
-interface FlutterCloth {
-  geo: THREE.PlaneGeometry;
-  baseZ: Float32Array;
-  width: number;
-  amp: number;
-  speed: number;
-  phase: number;
-}
-
 interface FlagDecalBundle {
   group: THREE.Group;
-  flutters: FlutterCloth[];
   dispose: () => void;
 }
 
@@ -412,7 +250,6 @@ function makeDecalMat(
   tex: THREE.CanvasTexture | null,
   fallbackHex: number,
   doubleSide = false,
-  alphaCutout = false,
 ): THREE.MeshBasicMaterial {
   const params: THREE.MeshBasicMaterialParameters = {
     color: tex ? 0xffffff : fallbackHex,
@@ -420,81 +257,21 @@ function makeDecalMat(
     polygonOffset: true,
     polygonOffsetFactor: -3,
     polygonOffsetUnits: -3,
+    transparent: Boolean(tex),
+    alphaTest: tex ? 0.25 : 0,
+    depthWrite: !tex,
   };
   if (tex) params.map = tex;
-  if (alphaCutout && tex) {
-    params.transparent = true;
-    params.alphaTest = 0.25;
-    params.depthWrite = false;
-  }
   return new THREE.MeshBasicMaterial(params);
 }
 
-function buildFlutteringFlag(
-  parent: THREE.Group,
-  pos: { x: number; y: number; z: number },
-  flagW: number,
-  flagH: number,
-  mat: THREE.MeshBasicMaterial,
-  disposables: Array<{ dispose: () => void }>,
-  flutters: FlutterCloth[],
-  phase = 0,
-): THREE.Mesh {
-  const segX = 8;
-  const geo = new THREE.PlaneGeometry(flagW, flagH, segX, 2);
-  // Shift so hoist edge sits cleanly at x = 0 on the mast/pole
-  geo.translate(flagW * 0.5, 0, 0);
-  const posAttr = geo.attributes.position as THREE.BufferAttribute;
-  const baseZ = new Float32Array(posAttr.count);
-  for (let i = 0; i < posAttr.count; i++) {
-    baseZ[i] = posAttr.getZ(i);
-  }
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.position.set(pos.x, pos.y, pos.z);
-  parent.add(mesh);
-  disposables.push(geo);
-  flutters.push({
-    geo,
-    baseZ,
-    width: flagW,
-    amp: flagH * 0.14,
-    speed: 5.2,
-    phase,
-  });
-  return mesh;
-}
-
-function makePoleMesh(
-  parent: THREE.Group,
-  x: number,
-  y0: number,
-  z: number,
-  height: number,
-  accentHex: number,
-  disposables: Array<{ dispose: () => void }>,
-): void {
-  const poleGeo = new THREE.CylinderGeometry(0.024, 0.032, height, 6);
-  const poleMat = new THREE.MeshBasicMaterial({ color: 0x64748b });
-  const pole = new THREE.Mesh(poleGeo, poleMat);
-  pole.position.set(x, y0 + height * 0.5, z);
-  parent.add(pole);
-
-  const capGeo = new THREE.SphereGeometry(0.042, 6, 5);
-  const capMat = new THREE.MeshBasicMaterial({ color: accentHex });
-  const cap = new THREE.Mesh(capGeo, capMat);
-  cap.position.set(x, y0 + height + 0.025, z);
-  parent.add(cap);
-
-  disposables.push(poleGeo, poleMat, capGeo, capMat);
-}
-
-/** Deterministic seed from catalogId so frayed notches vary cleanly across unit types without Math.random(). */
-function seedFromId(catalogId: string, side: Faction): number {
+/** Deterministic small tactical hull number derived from catalogId. */
+function hullCodeFromId(catalogId: string, side: Faction): string {
   let sum = side === 'blue' ? 11 : 47;
   for (let i = 0; i < catalogId.length; i++) {
-    sum = (sum + catalogId.charCodeAt(i) * (i + 3)) % 997;
+    sum = (sum + catalogId.charCodeAt(i) * (i + 3)) % 90;
   }
-  return sum;
+  return String(10 + sum);
 }
 
 /** Clear any previously attached universal flag decal bundle cleanly. */
@@ -530,13 +307,8 @@ export function applySoldierPaletteTint(
 }
 
 /**
- * Attach STRICTLY whitelisted, battle-worn polygonOffset faction identifiers:
- *  - Static obstacles: ZERO flags, ZERO poles, ZERO stripes, ZERO health bars
- *  - Active vehicles/trucks/IFVs/artillery: ONE subtle battle-worn flank decal (NO hovering pole!)
- *  - Active aircraft/jets: ONE battle-worn wing roundel (NO duplicate tail flags!)
- *  - Active ships: ONE battle-worn stern ensign (NO duplicate hull pennants!)
- *  - Infantry: ONE tiny battle-worn shoulder patch (NO pole!)
- *  - Stationed defensive structures (bunker, HQ, radar dome): ONE small clean painted emblem on wall/roof (NO mast!)
+ * Attach a single flush polygonOffset Canvas2D country decal onto active vehicles/vessels/aircraft.
+ * Zero floating poles, zero stern ensigns, zero decals on props/obstacles/chillers/mines/trenches/squad centers.
  */
 export function applyUniversalFlagDecals(params: {
   group: THREE.Group;
@@ -549,30 +321,6 @@ export function applyUniversalFlagDecals(params: {
   const { group, catalogId, domain, countryKey } = params;
   const side: Faction = params.side ?? 'blue';
   removeUniversalFlagDecals(group);
-
-  const kind = classifyFlagWhitelist(catalogId, domain);
-
-  // Live uniform palette swap on infantry rigs
-  if (kind === 'infantry') {
-    applySoldierPaletteTint(group, countryKey, side);
-    // Skip floating center flag / oversized patch on multi-soldier squad groups
-    const idLower = catalogId.toLowerCase();
-    const childGroupCount = group.children.filter((c) => c.type === 'Group').length;
-    if (
-      idLower.includes('squad') ||
-      idLower.includes('team') ||
-      idLower.includes('platoon') ||
-      idLower.includes('fireteam') ||
-      childGroupCount >= 2
-    ) {
-      return;
-    }
-  }
-
-  // Strict whitelist: static obstacles get ZERO flags, ZERO poles, ZERO emblems
-  if (kind === 'none') {
-    return;
-  }
 
   // Compute clean model bounding box (excluding existing FX / decal helpers)
   group.updateMatrixWorld(true);
@@ -593,131 +341,182 @@ export function applyUniversalFlagDecals(params: {
   const size = box.getSize(new THREE.Vector3());
   const center = box.getCenter(new THREE.Vector3());
   const colors = resolveFlagColorsHex(countryKey, side);
-  const { theme, primaryHex, highlightHex } = colors;
-  const idSeed = seedFromId(catalogId, side);
+  const { theme, primaryHex } = colors;
+
+  // Live uniform palette swap on infantry rigs
+  if (domain === 'infantry') {
+    applySoldierPaletteTint(group, countryKey, side);
+  }
 
   const decalGroup = new THREE.Group();
   decalGroup.name = 'universal_flag_decals';
   decalGroup.userData.excludeFromBounds = true;
 
   const disposables: Array<{ dispose: () => void }> = [];
-  const flutters: FlutterCloth[] = [];
 
-  if (kind === 'unit_air') {
-    // ONE crisp battle-worn wing roundel with transparent corners (zero black square pad, zero tail-flag clutter)
-    const roundelTex = createRoundelTexture(theme, side, 128, { battleWorn: true, seed: idSeed });
-    const roundelMat = makeDecalMat(roundelTex, primaryHex, true, true);
-    if (roundelTex) disposables.push(roundelTex);
-    disposables.push(roundelMat);
+  const flagTex = createFlagTexture(theme, side, 160, 104);
+  const flagMat = makeDecalMat(flagTex, primaryHex, false);
+  if (flagTex) disposables.push(flagTex);
+  disposables.push(flagMat);
 
-    const rSize = Math.max(0.32, Math.min(0.68, size.z * 0.13));
-    const wingGeo = new THREE.PlaneGeometry(rSize, rSize);
-    disposables.push(wingGeo);
-    const wingX = center.x + size.x * 0.04;
-    const wingY = box.max.y - Math.max(0.02, size.y * 0.18);
-    // Single battle-worn wing roundel positioned slightly above wing skin with polygonOffset + depthWrite:false
-    const m = new THREE.Mesh(wingGeo, roundelMat);
-    m.position.set(wingX, Math.max(center.y + 0.08, wingY), center.z + Math.max(0.42, size.z * 0.28));
-    m.rotation.x = -Math.PI / 2;
-    m.userData.excludeFromBounds = true;
-    m.userData.isFlagDecal = true;
-    decalGroup.add(m);
-  } else if (kind === 'unit_sea') {
-    // ONE battle-worn stern ensign flag (no duplicate hull pennant badges)
-    const flagTex = createFlagTexture(theme, side, 160, 104, { battleWorn: true, seed: idSeed });
-    const flagMat = makeDecalMat(flagTex, primaryHex, true, true);
-    if (flagTex) disposables.push(flagTex);
-    disposables.push(flagMat);
+  const idLow = catalogId.toLowerCase();
+  const isNoFlagProp =
+    domain === 'obstacles_props' ||
+    idLow.includes('mine') ||
+    idLow.includes('trench') ||
+    idLow.includes('duckboard') ||
+    idLow.includes('sandbag') ||
+    idLow.includes('hedgehog') ||
+    idLow.includes('teeth') ||
+    idLow.includes('wire') ||
+    idLow.includes('barrier') ||
+    idLow.includes('wall') ||
+    idLow.includes('berm') ||
+    idLow.includes('gate') ||
+    idLow.includes('crater') ||
+    idLow.includes('crate') ||
+    idLow.includes('cargo') ||
+    idLow.includes('pallet') ||
+    idLow.includes('barrel') ||
+    idLow.includes('drum') ||
+    idLow.includes('torpedo_tube') ||
+    idLow.includes('buoy') ||
+    idLow.includes('periscope') ||
+    idLow.includes('boulder') ||
+    idLow.includes('rock') ||
+    idLow.includes('debris') ||
+    idLow.includes('rubble') ||
+    idLow.includes('bridge') ||
+    idLow.includes('chiller') ||
+    idLow.includes('megapack') ||
+    idLow.includes('battery') ||
+    idLow.includes('transformer') ||
+    idLow.includes('inverter') ||
+    idLow.includes('tank_farm') ||
+    idLow.includes('pole') ||
+    idLow.includes('lamp') ||
+    idLow.includes('antenna') ||
+    idLow.includes('rack') ||
+    idLow.includes('console') ||
+    idLow.includes('desk') ||
+    idLow.includes('chair') ||
+    idLow.includes('table') ||
+    idLow.includes('screen') ||
+    idLow.includes('monitor') ||
+    idLow.includes('tree') ||
+    idLow.includes('bush') ||
+    idLow.includes('prop') ||
+    idLow.includes('obstacle') ||
+    idLow.includes('porta_potty');
 
-    const poleH = Math.max(0.95, Math.min(2.2, size.y * 0.5));
-    const fw = Math.max(0.62, Math.min(1.25, size.x * 0.15));
+  if (isNoFlagProp) {
+    // Zero flags/poles/decals on mines, trenches, chillers, obstacles, and static props.
+    group.add(decalGroup);
+    group.userData.flagDecalBundle = {
+      group: decalGroup,
+      dispose: () => {
+        for (const d of disposables) d.dispose();
+      },
+    };
+    return;
+  }
+
+  const isStationedStructure =
+    domain === 'interiors_hq' ||
+    domain === 'ai_grid' ||
+    idLow.includes('bunker') ||
+    idLow.includes('casemate') ||
+    idLow.includes('tower') ||
+    idLow.includes('hangar') ||
+    idLow.includes('shelter') ||
+    idLow.includes('hall') ||
+    idLow.includes('hq');
+
+  const isAircraft =
+    domain === 'air' &&
+    !isStationedStructure &&
+    !idLow.includes('helipad') &&
+    !idLow.includes('deflector') &&
+    !idLow.includes('winch');
+
+  if (isAircraft) {
+    // Single battle-worn tail-fin flash snapped flush onto the vertical fin
+    const fw = Math.max(0.28, Math.min(0.62, size.x * 0.11));
     const fh = fw * 0.62;
-    const sternX = box.min.x + size.x * 0.16;
-    const baseY = Math.max(box.min.y + size.y * 0.48, 0.45);
-    makePoleMesh(decalGroup, sternX, baseY, center.z, poleH, highlightHex, disposables);
-    const flagMesh = buildFlutteringFlag(
-      decalGroup,
-      { x: sternX, y: baseY + poleH - fh * 0.55, z: center.z },
-      fw,
-      fh,
-      flagMat,
-      disposables,
-      flutters,
-      0.4,
-    );
-    flagMesh.userData.excludeFromBounds = true;
-    flagMesh.userData.isFlagDecal = true;
-  } else if (kind === 'infantry') {
-    // ONE tiny battle-worn shoulder patch emblem on viewer-facing arm (zero pole above head)
-    const flagTex = createFlagTexture(theme, side, 96, 62, { battleWorn: true, seed: idSeed });
-    const flagMat = makeDecalMat(flagTex, primaryHex, false, true);
-    if (flagTex) disposables.push(flagTex);
-    disposables.push(flagMat);
-
-    const pw = 0.14;
-    const ph = 0.09;
-    const patchGeo = new THREE.PlaneGeometry(pw, ph);
-    disposables.push(patchGeo);
-    const patchY = Math.max(0.92, box.min.y + size.y * 0.68);
-    const patchZ = Math.max(0.22, Math.min(0.36, size.z * 0.32));
-    const patch = new THREE.Mesh(patchGeo, flagMat);
-    patch.position.set(center.x, patchY, center.z + patchZ);
-    patch.rotation.y = 0;
-    patch.userData.excludeFromBounds = true;
-    patch.userData.isFlagDecal = true;
-    decalGroup.add(patch);
-  } else if (kind === 'unit_vehicle') {
-    // STRICTLY 1 battle-worn torn flag decal max per active military unit (FrontSide so text/flags never mirror)
-    const flagTex = createFlagTexture(theme, side, 160, 104, { battleWorn: true, seed: idSeed });
-    const flagMat = makeDecalMat(flagTex, primaryHex, false, true);
-    if (flagTex) disposables.push(flagTex);
-    disposables.push(flagMat);
-
-    const bw = Math.max(0.36, Math.min(0.68, size.x * 0.15));
+    const finGeo = new THREE.PlaneGeometry(fw, fh);
+    disposables.push(finGeo);
+    const finX = box.min.x + size.x * 0.18;
+    const finY = box.max.y - fh * 0.72;
+    const m = new THREE.Mesh(finGeo, flagMat);
+    m.position.set(finX, finY, center.z + Math.max(0.05, size.z * 0.035));
+    decalGroup.add(m);
+  } else if (domain === 'sea') {
+    // Active ships/vessels only: ONE flat decal snapped flush onto hull side via Box3
+    const bw = Math.max(0.45, Math.min(1.05, size.x * 0.11));
     const bh = bw * 0.62;
     const badgeGeo = new THREE.PlaneGeometry(bw, bh);
     disposables.push(badgeGeo);
-
-    const sideZ = Math.max(0.52, size.z * 0.52);
-    const badgeY = Math.max(0.54, Math.min(1.35, box.min.y + Math.min(size.y, 2.4) * 0.44));
+    const sideZ = Math.max(0.22, size.z * 0.5 + 0.008);
+    const badgeY = box.min.y + size.y * 0.36;
     const badge = new THREE.Mesh(badgeGeo, flagMat);
-    badge.position.set(center.x, badgeY, center.z + sideZ);
-    badge.rotation.y = 0;
-    badge.userData.excludeFromBounds = true;
-    badge.userData.isFlagDecal = true;
+    badge.position.set(center.x - size.x * 0.12, badgeY, center.z + sideZ);
     decalGroup.add(badge);
-  } else {
-    // 'structure_hq': ONE small clean crisp painted emblem flat on the front wall,
-    // strictly capped below any tall thin antenna masts!
-    const cleanEmblemTex = createFlagTexture(theme, side, 160, 104, { battleWorn: false, seed: idSeed });
-    const emblemMat = makeDecalMat(cleanEmblemTex, primaryHex, false, false);
-    if (cleanEmblemTex) disposables.push(cleanEmblemTex);
-    disposables.push(emblemMat);
-
-    const ew = Math.max(0.45, Math.min(0.92, Math.min(size.x, size.z) * 0.32));
-    const eh = ew * 0.62;
-    const emblemGeo = new THREE.PlaneGeometry(ew, eh);
+  } else if (domain === 'infantry') {
+    if (
+      idLow.includes('squad') ||
+      idLow.includes('team') ||
+      idLow.includes('fireteam') ||
+      idLow.includes('platoon')
+    ) {
+      // Zero flags on squad centers
+      group.add(decalGroup);
+      group.userData.flagDecalBundle = {
+        group: decalGroup,
+        dispose: () => {
+          for (const d of disposables) d.dispose();
+        },
+      };
+      return;
+    }
+    // Tiny compact shoulder patch tucked flush on the upper arm
+    const pw = 0.095;
+    const ph = 0.062;
+    const patchGeo = new THREE.PlaneGeometry(pw, ph);
+    disposables.push(patchGeo);
+    const patchY = box.min.y + size.y * 0.69;
+    const armZ = Math.min(0.24, size.z * 0.28 + 0.008);
+    const patch = new THREE.Mesh(patchGeo, flagMat);
+    patch.position.set(center.x - size.x * 0.06, patchY, center.z + armZ);
+    decalGroup.add(patch);
+  } else if (domain === 'ground') {
+    // Ground military hardware: ONE flat painted decal snapped flush onto hull side via Box3
+    const bw = Math.max(0.28, Math.min(0.58, size.x * 0.12));
+    const bh = bw * 0.62;
+    const badgeGeo = new THREE.PlaneGeometry(bw, bh);
+    disposables.push(badgeGeo);
+    const sideZ = Math.max(0.18, size.z * 0.5 + 0.008);
+    const badgeY = box.min.y + size.y * 0.44;
+    const badge = new THREE.Mesh(badgeGeo, flagMat);
+    badge.position.set(center.x - size.x * 0.05, badgeY, center.z + sideZ);
+    decalGroup.add(badge);
+  } else if (isStationedStructure) {
+    // Stationed HQ/bunkers: one flat painted emblem flush on the front facade
+    const bw = Math.max(0.45, Math.min(0.95, size.x * 0.22));
+    const bh = bw * 0.62;
+    const emblemGeo = new THREE.PlaneGeometry(bw, bh);
     disposables.push(emblemGeo);
-
-    const cappedBodyH = Math.min(size.y, 2.8);
-    const wallZ = Math.max(0.45, size.z * 0.515);
-    const wallY = Math.max(0.58, Math.min(1.68, box.min.y + cappedBodyH * 0.44));
-    const frontEmblem = new THREE.Mesh(emblemGeo, emblemMat);
-    frontEmblem.position.set(center.x, wallY, center.z + wallZ);
-    frontEmblem.userData.excludeFromBounds = true;
-    frontEmblem.userData.isFlagDecal = true;
-    decalGroup.add(frontEmblem);
+    const emblem = new THREE.Mesh(emblemGeo, flagMat);
+    emblem.position.set(center.x, box.min.y + Math.min(size.y * 0.42, 1.35), box.max.z + 0.008);
+    decalGroup.add(emblem);
   }
 
   decalGroup.traverse((child) => {
     child.userData.excludeFromBounds = true;
     child.userData.isFlagDecal = true;
   });
-
   group.add(decalGroup);
   const bundle: FlagDecalBundle = {
     group: decalGroup,
-    flutters,
     dispose: () => {
       for (const d of disposables) d.dispose();
     },
@@ -725,19 +524,7 @@ export function applyUniversalFlagDecals(params: {
   group.userData.flagDecalBundle = bundle;
 }
 
-/** Pure f(t) sinusoidal wave update for all fluttering cloth flags/ensigns/pennants. */
-export function updateFlagDecals(group: THREE.Group, t: number): void {
-  const bundle = group.userData.flagDecalBundle as FlagDecalBundle | undefined;
-  if (!bundle) return;
-  for (let i = 0; i < bundle.flutters.length; i++) {
-    const f = bundle.flutters[i];
-    const attr = f.geo.attributes.position as THREE.BufferAttribute;
-    for (let v = 0; v < attr.count; v++) {
-      const lx = attr.getX(v);
-      const u = Math.max(0, Math.min(1, lx / Math.max(0.01, f.width)));
-      const wave = Math.sin(u * 6.2 - t * f.speed + f.phase) * f.amp * (0.18 + u * 0.92);
-      attr.setZ(v, f.baseZ[v] + wave);
-    }
-    attr.needsUpdate = true;
-  }
+/** No-op kept for caller compatibility — all decals are strictly static flush hull markings. */
+export function updateFlagDecals(_group: THREE.Group, _t: number): void {
+  // Zero fluttering flags or floating poles exist.
 }

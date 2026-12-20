@@ -210,6 +210,7 @@ export function buildEraAsset(id: EraAssetId, style?: DioramaStyleLayer): THREE.
         bGeo.rotateZ(-Math.PI / 2);
         const barrel = addCelMesh(body, bGeo, darkMat, ink, { x: 1.1, y: 0.84, z: s * 1.3 });
         const muzzle = new THREE.Object3D();
+        if (s < 0) muzzle.name = 'muzzle_anchor';
         muzzle.position.set(0.68, 0, 0);
         barrel.add(muzzle);
         fxRigs.push(createBarrelFxRig(muzzle, 0.62, 0xffbe55));
@@ -234,7 +235,7 @@ export function buildEraAsset(id: EraAssetId, style?: DioramaStyleLayer): THREE.
       g.add(tracks.group);
       g.userData.weaponAnchors = {
         combatClass: 'tank',
-        muzzleAnchor: barrels[0]?.children[0] ?? barrels[0],
+        muzzleAnchor: barrels[0]?.getObjectByName('muzzle_anchor') ?? barrels[0],
       };
 
       updateFn = (t: number) => {
@@ -283,7 +284,7 @@ export function buildEraAsset(id: EraAssetId, style?: DioramaStyleLayer): THREE.
       const wR = addCelMesh(plane, createBeveledBoxGeo(0.86, 0.08, 2.2, 0.03), linen, ink, { x: 0.28, y: 0.62, z: -1.1 });
       wL.name = 'wingLeft';
       wR.name = 'wingRight';
-      const pylonL = new THREE.Object3D(); pylonL.position.set(0.42, -0.32, 1.05); plane.add(pylonL);
+      const pylonL = new THREE.Object3D(); pylonL.name = 'muzzle_anchor'; pylonL.position.set(0.42, -0.32, 1.05); plane.add(pylonL);
       const pylonR = new THREE.Object3D(); pylonR.position.set(0.42, -0.32, -1.05); plane.add(pylonR);
       addCelMesh(plane, createBeveledBoxGeo(0.78, 0.08, 3.9, 0.03), linen, ink, { x: 0.14, y: -0.22, z: 0 });
       for (const sz of [-1.25, -0.45, 0.45, 1.25]) {
@@ -385,6 +386,7 @@ export function buildEraAsset(id: EraAssetId, style?: DioramaStyleLayer): THREE.
       const barrel = addCelMesh(gunPivot, bGeo, trackDark, ink, { x: 1.05, y: 0, z: 0 });
       barrel.name = 'barrel';
       const muzzle = new THREE.Object3D();
+      muzzle.name = 'muzzle_anchor';
       muzzle.position.set(1.16, 0, 0);
       barrel.add(muzzle);
       const fx = createBarrelFxRig(muzzle, 0.82, 0xffc857);
@@ -443,7 +445,7 @@ export function buildEraAsset(id: EraAssetId, style?: DioramaStyleLayer): THREE.
       const fwR = addCelMesh(plane, createBeveledBoxGeo(1.08, 0.1, 2.25, 0.03), wingMat, ink, { x: 0.25, y: -0.14, z: -1.12 });
       fwL.name = 'wingLeft';
       fwR.name = 'wingRight';
-      const pylonFL = new THREE.Object3D(); pylonFL.position.set(0.95, -0.22, 1.05); plane.add(pylonFL);
+      const pylonFL = new THREE.Object3D(); pylonFL.name = 'muzzle_anchor'; pylonFL.position.set(0.95, -0.22, 1.05); plane.add(pylonFL);
       const pylonFR = new THREE.Object3D(); pylonFR.position.set(0.95, -0.22, -1.05); plane.add(pylonFR);
       // Wing cannons
       for (const sz of [-1.05, 1.05]) {

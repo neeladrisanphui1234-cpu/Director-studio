@@ -6,6 +6,7 @@ import {
   DIORAMA_OCEAN_HEX,
   disposeSeaAssetGroup,
 } from './dioramaSeaAssets';
+import { createProceduralGroundTexture } from './dioramaLightingPresets';
 
 export type WorldTerrainType =
   | 'ocean'
@@ -405,12 +406,14 @@ function buildDesertDunesTerrain(): TerrainResult {
 
   const sandMat = new THREE.MeshStandardMaterial({
     vertexColors: true,
+    map: createProceduralGroundTexture('desert', 18),
     roughness: 0.94,
     metalness: 0.03,
     flatShading: true,
   });
 
   const terrainMesh = new THREE.Mesh(geo, sandMat);
+  terrainMesh.receiveShadow = true;
   terrainMesh.userData.excludeFromBounds = true;
   group.add(terrainMesh);
 
@@ -602,18 +605,21 @@ function buildRunwayTarmacTerrain(): TerrainResult {
   fieldGeo.rotateX(-Math.PI / 2);
   const fieldMat = new THREE.MeshStandardMaterial({
     color: 0x20292d,
+    map: createProceduralGroundTexture('mud', 20),
     roughness: 0.94,
     metalness: 0.04,
     flatShading: true,
   });
   const fieldMesh = new THREE.Mesh(fieldGeo, fieldMat);
+  fieldMesh.receiveShadow = true;
   fieldMesh.position.y = -0.04;
   fieldMesh.userData.excludeFromBounds = true;
   group.add(fieldMesh);
 
   // Main dark asphalt runway strip flush at top y = 0.0 (height = 0.08, center y = -0.04)
   const asphaltMat = new THREE.MeshStandardMaterial({
-    color: 0x2f353c,
+    color: 0x3b424b,
+    map: createProceduralGroundTexture('tarmac', 10),
     roughness: 0.88,
     metalness: 0.08,
     flatShading: true,
@@ -866,12 +872,14 @@ function buildMuddyPlainsTerrain(): TerrainResult {
 
   const mudMat = new THREE.MeshStandardMaterial({
     vertexColors: true,
+    map: createProceduralGroundTexture('mud', 18),
     roughness: 0.93,
     metalness: 0.04,
     flatShading: true,
   });
 
   const mudMesh = new THREE.Mesh(geo, mudMat);
+  mudMesh.receiveShadow = true;
   mudMesh.userData.excludeFromBounds = true;
   group.add(mudMesh);
 

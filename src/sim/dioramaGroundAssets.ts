@@ -400,8 +400,10 @@ export function createTank(camo: CamoPresetId = 'naval_slate'): GroundAssetResul
   muzzleCollar.position.set(2.44, 0, 0);
 
   const weaponAnchor = new THREE.Object3D();
+  weaponAnchor.name = 'muzzle_anchor';
   weaponAnchor.position.set(2.54, 0, 0);
   recoilNode.add(weaponAnchor);
+  group.userData.weaponAnchors = { combatClass: 'tank', muzzleAnchor: weaponAnchor };
 
   const barrelFx = createBarrelFxRig(weaponAnchor, 1.05, 0xffc857);
 
@@ -707,8 +709,10 @@ export function createArtillery(camo: CamoPresetId = 'naval_slate'): GroundAsset
   brake.position.set(2.58, 0.08, 0);
 
   const weaponAnchor = new THREE.Object3D();
+  weaponAnchor.name = 'muzzle_anchor';
   weaponAnchor.position.set(2.74, 0.08, 0);
   recoilNode.add(weaponAnchor);
+  group.userData.weaponAnchors = { combatClass: 'artillery', muzzleAnchor: weaponAnchor };
 
   const barrelFx = createBarrelFxRig(weaponAnchor, 1.25, 0xffb347);
 

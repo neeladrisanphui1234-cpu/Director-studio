@@ -88,6 +88,7 @@ export interface CelToonOptions {
   transparent?: boolean;
   opacity?: number;
   depthWrite?: boolean;
+  map?: THREE.Texture | null;
 }
 
 /** Create a crisp 3-band stepped MeshToonMaterial using the shared gradient map. */
@@ -107,6 +108,7 @@ export function makeCelToonMaterial(
     transparent: opts.transparent ?? false,
     opacity: opts.opacity ?? 1,
     depthWrite: opts.depthWrite ?? true,
+    ...(opts.map ? { map: opts.map } : {}),
   });
   return mat;
 }

@@ -22,6 +22,7 @@ import {
   createStageRunner,
 } from '../sim/dioramaStageRunner';
 import {
+  type BakedBattleSim,
   CAMERA_PRESET_OPTIONS,
   type CameraShotPreset,
   DOCTRINE_OPTIONS,
@@ -29,17 +30,24 @@ import {
   type SandboxConfig,
   type SandboxItemTeam,
   type SandboxPlacementItem,
+  type SimBattlePhase,
+  type SimSpawnOverride,
   TERRAIN_OPTIONS,
+  bakeBattleSimTimeline,
   buildSandboxManifestJson,
   buildStageExportJson,
   cloneSandboxConfig,
   compileSandboxPlan,
   computeHorizontalBoxRadius,
-  evaluateSandboxCamera,
+  evaluateDirectorCamera,
   getCatalogLabel,
-  parseUniversalStageInput,
+  parseStageScriptToSandbox,
   relaxSandboxPositions,
+  sampleBakedBattleSim,
 } from '../sim/dioramaBattleSandbox';
+import { sampleGroundHeight } from '../sim/dioramaCollisionAndPhysics';
+import { recordDeterministicClip } from '../capture/ClipRecorder';
+import type { ScenarioId } from '../sim/types';
 import {
   CAMO_PRESETS,
   CAMO_PRESET_ORDER,
@@ -57,6 +65,7 @@ import {
   type UnitDestructionRig,
   createUnitDestructionRig,
   getWorldWeaponAnchor,
+  measureLocalMuzzle,
   resolveCombatClass,
   updateUnitDestructionRig,
 } from '../sim/dioramaWeaponHardpoints';
@@ -65,6 +74,35 @@ import {
   applyUniversalFlagDecals,
   updateFlagDecals,
 } from '../sim/dioramaFlagDecals';
+import {
+  EXAMPLE_SCENE_SCRIPT_V2,
+  type SceneScriptCaptionPos,
+  type SceneScriptRunnerHandle,
+  type SceneScriptTimeline,
+  createSceneScriptRunner,
+  parseSceneScriptV2,
+} from '../sim/sceneScriptRunner';
+import {
+  type GradientSkyDomeHandle,
+  createGradientSkyDome,
+  disposeGlbGroup,
+  loadHeroGlbFromFile,
+} from '../sim/glbHeroLoader';
+import {
+  type ExplodedViewHandle,
+  applyExplodedView,
+  disposeExplodedView,
+  prepareExplodedView,
+} from '../sim/explodedView';
+import {
+  LIGHTING_MOOD_LIST,
+  LIGHTING_MOOD_PRESETS,
+  type LightingMoodId,
+  configureShadowKeyLight,
+  createProceduralGroundTexture,
+  defaultMoodForTerrain,
+  groundTextureKindForTerrain,
+} from '../sim/dioramaLightingPresets';
 
 function combatClassToCampaignKind(catalogId: string): CampaignUnitState['kind'] {
   const cls = resolveCombatClass(catalogId);
@@ -99,7 +137,7 @@ const DEMO_DURATION_SEC = 6.0;
 const GRID_XS = [-10, -7.5, -5, -2.5, 0, 2.5, 5, 7.5, 10] as const;
 const GRID_ZS = [-6, -3, 0, 3, 6] as const;
 
-type LabMode = 'inspector' | 'sandbox';
+type LabMode = 'inspector' | 'sandbox' | 'script';
 
 interface SandboxUnitActor {
   item: SandboxPlacementItem;
@@ -153,7 +191,7 @@ export const StageLabPanel: React.FC<{
   const mountRef = useRef<HTMLDivElement | null>(null);
   const showSafeZone = Boolean(externalSafeZone);
 
-  const [mode, setMode] = useState<LabMode>('inspector');
+  const [mode, setMode] = useState<LabMode>('sandbox');
   const [era, setEra] = useState<'all' | CatalogEra>('all');
   const [category, setCategory] = useState<'all' | CatalogCategory>('all');
   const [selectedId, setSelectedId] = useState<string>(CATALOG_ASSETS[0]?.id ?? '');
@@ -176,9 +214,16 @@ export const StageLabPanel: React.FC<{
   const [placeX, setPlaceX] = useState<number>(-5);
   const [placeZ, setPlaceZ] = useState<number>(0);
   const [cameraPreset, setCameraPreset] = useState<CameraShotPreset>('auto');
-  const [activeShotLabel, setActiveShotLabel] = useState<string>('Wide Establishing');
+  const [activeShotLabel, setActiveShotLabel] = useState<string>('Establishing Low-Wide');
   const [hitStopUi, setHitStopUi] = useState<boolean>(false);
   const [flashAlphaUi, setFlashAlphaUi] = useState<number>(0);
+  const [hudStats, setHudStats] = useState<{
+    blueAlive: number;
+    blueTotal: number;
+    redAlive: number;
+    redTotal: number;
+    phase: SimBattlePhase;
+  }>({ blueAlive: 0, blueTotal: 0, redAlive: 0, redTotal: 0, phase: 'opening' });
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle');
   const [battleOutcome, setBattleOutcome] = useState<string>('');
   const [showBuilder, setShowBuilder] = useState<boolean>(true);
@@ -186,6 +231,66 @@ export const StageLabPanel: React.FC<{
   const [pasteText, setPasteText] = useState<string>('');
   const [pasteFeedback, setPasteFeedback] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
   const [lastPastedManifest, setLastPastedManifest] = useState<string | null>(null);
+  const [exportState, setExportState] = useState<{
+    active: boolean;
+    pct: number;
+    status: string;
+  }>({ active: false, pct: 0, status: '' });
+  const [scriptOpen, setScriptOpen] = useState<boolean>(false);
+  const [scriptText, setScriptText] = useState<string>(() =>
+    JSON.stringify(EXAMPLE_SCENE_SCRIPT_V2, null, 2),
+  );
+  const [scriptTimeline, setScriptTimeline] = useState<SceneScriptTimeline | null>(null);
+  const [scriptFeedback, setScriptFeedback] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
+  const [scriptHud, setScriptHud] = useState<{
+    sceneIdx: number;
+    sceneId: string;
+    totalScenes: number;
+    camMode: string;
+    fov: number;
+    voText: string;
+    captionPos: SceneScriptCaptionPos;
+    flashAlpha: number;
+  }>({
+    sceneIdx: 0,
+    sceneId: '',
+    totalScenes: 0,
+    camMode: 'low_angle',
+    fov: 42,
+    voText: '',
+    captionPos: 'bottom',
+    flashAlpha: 0,
+  });
+  const [importedGlbName, setImportedGlbName] = useState<string | null>(null);
+  const [importedGlbError, setImportedGlbError] = useState<string | null>(null);
+  const [explodeAmt, setExplodeAmt] = useState<number>(0);
+  const [lightingMood, setLightingMood] = useState<LightingMoodId>('daylight_desert');
+  const glbInputRef = useRef<HTMLInputElement | null>(null);
+  const importedGlbGroupRef = useRef<THREE.Group | null>(null);
+  const explodedHandleRef = useRef<ExplodedViewHandle | null>(null);
+  const exportCancelRef = useRef<(() => void) | null>(null);
+  const stepSandboxAtRef = useRef<
+    | ((
+        localT: number,
+        aspectOverride?: number,
+      ) => {
+        shotLabel: string;
+        hitStopActive: boolean;
+        flashAlpha: number;
+        camX: number;
+        camY: number;
+        zoom: number;
+        blueAlive: number;
+        blueTotal: number;
+        redAlive: number;
+        redTotal: number;
+        phase: SimBattlePhase;
+        projectiles: number;
+        explosions: number;
+        hasRecentHit: boolean;
+      })
+    | null
+  >(null);
   const nextUidRef = useRef<number>(1);
 
   const eraCounts = useMemo(() => {
@@ -245,7 +350,12 @@ export const StageLabPanel: React.FC<{
   const sandboxPlan = useMemo(() => compileSandboxPlan(sandbox), [sandbox]);
   const activeStyleId: DioramaStyleLayerId =
     mode === 'sandbox' ? sandbox.styleLayer : styleId;
-  const activeDuration = mode === 'sandbox' ? sandboxPlan.spec.durationSec : DEMO_DURATION_SEC;
+  const activeDuration =
+    mode === 'script' && scriptTimeline
+      ? scriptTimeline.totalDurationSec
+      : mode === 'sandbox'
+        ? sandboxPlan.spec.durationSec
+        : DEMO_DURATION_SEC;
 
   // Refs synced cleanly for the single rAF loop (zero WebGL teardown on slider/toggle)
   const stateRef = useRef({
@@ -272,21 +382,41 @@ export const StageLabPanel: React.FC<{
   const localTRef = useRef<number>(0);
 
   const sceneRef = useRef<{
+    renderer: THREE.WebGLRenderer;
     scene: THREE.Scene;
     camera: THREE.PerspectiveCamera;
     controls: OrbitControls;
+    hemi: THREE.HemisphereLight;
+    sun: THREE.DirectionalLight;
+    fill: THREE.DirectionalLight;
+    rim: THREE.DirectionalLight;
+    skyDome: GradientSkyDomeHandle;
     ground: THREE.Mesh;
     grid: THREE.GridHelper;
     activeAsset: CatalogAssetHandle | null;
     runner: StageRunnerHandle | null;
+    scriptRunner: SceneScriptRunnerHandle | null;
     demoExtras: THREE.Group | null;
     demoHandles: CatalogAssetHandle[];
     sandboxRoot: THREE.Group | null;
     sandboxActors: SandboxUnitActor[];
+    bakedSim: BakedBattleSim | null;
+    projPool: THREE.Mesh[];
+    fxPool: {
+      muzzles: THREE.Mesh[];
+      blasts: THREE.Mesh[];
+      rings: THREE.Mesh[];
+      craters: THREE.Mesh[];
+      smokes: THREE.Mesh[];
+    } | null;
     destructionRigs: Array<{ rig: UnitDestructionRig; hitSec: number }>;
   } | null>(null);
 
   const disposeActiveSceneObjects = (cur: NonNullable<typeof sceneRef.current>) => {
+    if (explodedHandleRef.current) {
+      disposeExplodedView(explodedHandleRef.current);
+      explodedHandleRef.current = null;
+    }
     if (cur.activeAsset) {
       cur.scene.remove(cur.activeAsset.group);
       cur.activeAsset.dispose();
@@ -297,6 +427,13 @@ export const StageLabPanel: React.FC<{
       cur.runner.dispose();
       cur.runner = null;
     }
+    if (cur.scriptRunner) {
+      cur.scene.remove(cur.scriptRunner.group);
+      cur.scriptRunner.dispose();
+      cur.scriptRunner = null;
+    }
+    cur.ground.visible = true;
+    cur.grid.visible = true;
     if (cur.demoExtras) {
       cur.scene.remove(cur.demoExtras);
       cur.demoHandles.forEach((h) => h.dispose());
@@ -312,6 +449,10 @@ export const StageLabPanel: React.FC<{
         disposeThreeObj(a.ring);
       });
       cur.sandboxActors = [];
+      cur.projPool = [];
+      cur.fxPool = null;
+      cur.bakedSim = null;
+      disposeThreeObj(cur.sandboxRoot);
       cur.sandboxRoot = null;
     }
   };
@@ -330,15 +471,23 @@ export const StageLabPanel: React.FC<{
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    const initLayer = DIORAMA_STYLE_LAYERS.modern_tactical;
-    scene.background = new THREE.Color(initLayer.skyTopHex);
-    scene.fog = new THREE.FogExp2(initLayer.fogHex, initLayer.fogDensity);
+    const initMood = LIGHTING_MOOD_PRESETS.daylight_desert;
+    scene.background = new THREE.Color(initMood.skyHorizonHex);
+    scene.fog = new THREE.FogExp2(initMood.fogHex, initMood.fogDensity);
+
+    const skyDome = createGradientSkyDome(
+      initMood.skyTopHex,
+      initMood.skyMidHex,
+      initMood.skyHorizonHex,
+      150,
+    );
+    scene.add(skyDome.mesh);
 
     const camera = new THREE.PerspectiveCamera(
       42,
       (container.clientWidth || 640) / Math.max(1, container.clientHeight || 480),
       0.1,
-      200,
+      240,
     );
     camera.position.set(6, 4.2, 7.5);
 
@@ -348,21 +497,30 @@ export const StageLabPanel: React.FC<{
     controls.target.set(0, 1.0, 0);
     controls.update();
 
-    const hemi = new THREE.HemisphereLight(0xdce8f5, 0x262c34, 0.95);
+    // Locked 3-mood rig: lifted hemisphere (>= 1.1), shadow-casting key, fill bounce, cool rear rim (>= 0.9)
+    const hemi = new THREE.HemisphereLight(
+      initMood.hemiSkyHex,
+      initMood.hemiGroundHex,
+      initMood.hemiIntensity,
+    );
     scene.add(hemi);
-    const sun = new THREE.DirectionalLight(0xfff4df, 1.45);
-    sun.position.set(9, 14, 8);
-    sun.castShadow = true;
+    const sun = new THREE.DirectionalLight(initMood.keyHex, initMood.keyIntensity);
+    sun.position.set(initMood.keyPos[0], initMood.keyPos[1], initMood.keyPos[2]);
+    configureShadowKeyLight(sun, 26, 1024);
     scene.add(sun);
-    const rim = new THREE.DirectionalLight(0x7dd3fc, 0.55);
-    rim.position.set(-10, 8, -9);
+    const fill = new THREE.DirectionalLight(0xa3c9e8, 0.55);
+    fill.position.set(-10, 6, 9);
+    scene.add(fill);
+    const rim = new THREE.DirectionalLight(initMood.rimHex, initMood.rimIntensity);
+    rim.position.set(initMood.rimPos[0], initMood.rimPos[1], initMood.rimPos[2]);
     scene.add(rim);
 
-    const groundGeo = new THREE.PlaneGeometry(56, 56);
+    const groundGeo = new THREE.PlaneGeometry(72, 72);
     const groundMat = new THREE.MeshStandardMaterial({
-      color: initLayer.groundTintHex,
+      color: initMood.groundTintHex,
+      map: createProceduralGroundTexture('desert', 14),
       roughness: 0.92,
-      metalness: 0.05,
+      metalness: 0.04,
     });
     const ground = new THREE.Mesh(groundGeo, groundMat);
     ground.rotation.x = -Math.PI / 2;
@@ -374,17 +532,27 @@ export const StageLabPanel: React.FC<{
     scene.add(grid);
 
     sceneRef.current = {
+      renderer,
       scene,
       camera,
       controls,
+      hemi,
+      sun,
+      fill,
+      rim,
+      skyDome,
       ground,
       grid,
       activeAsset: null,
       runner: null,
+      scriptRunner: null,
       demoExtras: null,
       demoHandles: [],
       sandboxRoot: null,
       sandboxActors: [],
+      bakedSim: null,
+      projPool: [],
+      fxPool: null,
       destructionRigs: [],
     };
 
@@ -405,10 +573,242 @@ export const StageLabPanel: React.FC<{
     let lastHitStop = false;
     let lastFlash = 0;
 
+    const stepSandboxFrame = (localT: number, aspectOverride?: number) => {
+      const cur = sceneRef.current;
+      const st = stateRef.current;
+      const baked = cur?.bakedSim;
+      if (!cur || !baked) {
+        return {
+          shotLabel: 'Establishing Low-Wide',
+          hitStopActive: false,
+          flashAlpha: 0,
+          camX: 0,
+          camY: 0,
+          zoom: 1,
+          blueAlive: 0,
+          blueTotal: 0,
+          redAlive: 0,
+          redTotal: 0,
+          phase: 'opening' as SimBattlePhase,
+          projectiles: 0,
+          explosions: 0,
+          hasRecentHit: false,
+        };
+      }
+
+      const snap = sampleBakedBattleSim(baked, localT);
+      const actorById = new Map<string, SandboxUnitActor>();
+      for (let i = 0; i < cur.sandboxActors.length; i++) {
+        actorById.set(cur.sandboxActors[i].item.id, cur.sandboxActors[i]);
+      }
+
+      // 1) STRICT MIRROR: Three.js meshes ONLY copy SimEntity state (pos/yaw/bank/recoil/wreck tilt)
+      let smokeIdx = 0;
+      const smokePool = cur.fxPool?.smokes ?? [];
+      for (let i = 0; i < snap.entities.length; i++) {
+        const ent = snap.entities[i];
+        const actor = actorById.get(ent.id);
+        if (!actor) continue;
+        const grp = actor.handle.group;
+
+        if (ent.state !== 'dead') {
+          actor.handle.update(snap.timeSec);
+          updateFlagDecals(grp, snap.timeSec);
+        }
+
+        const recoilBack = ent.domain === 'static' || ent.state === 'dead' ? 0 : ent.recoil * 0.28;
+        const rx = -Math.cos(ent.yaw) * recoilBack;
+        const rz = Math.sin(ent.yaw) * recoilBack;
+        grp.position.set(ent.pos.x + rx, ent.pos.y, ent.pos.z + rz);
+        grp.rotation.order = 'YXZ';
+        grp.rotation.y = ent.yaw;
+        grp.rotation.z =
+          ent.state === 'dead'
+            ? ent.wreckTiltZ
+            : ent.pitchRad + ent.hitTiltZ;
+        grp.rotation.x =
+          ent.state === 'dead'
+            ? ent.wreckTiltX
+            : ent.rollRad + ent.hitTiltX;
+
+        if (ent.team !== 'prop') {
+          actor.ring.visible = ent.state !== 'dead';
+          const gY = sampleGroundHeight(baked.config.terrain, ent.pos.x, ent.pos.z);
+          actor.ring.position.set(ent.pos.x, gY + 0.025, ent.pos.z);
+        } else {
+          actor.ring.visible = false;
+        }
+
+        // Rising smoke column tethered strictly to dead wrecks
+        if (ent.state === 'dead' && ent.deadAtSec !== null) {
+          const deadAge = Math.max(0, localT - ent.deadAtSec);
+          for (let p = 0; p < 3; p++) {
+            const puff = smokePool[smokeIdx++];
+            if (!puff) break;
+            const cycle = (deadAge * 0.72 + p * 0.33) % 1;
+            const py = ent.pos.y + 0.6 + cycle * 4.4;
+            const px = ent.pos.x + Math.sin(cycle * 5.2 + i + p) * (0.25 + cycle * 0.65);
+            const pz = ent.pos.z + Math.cos(cycle * 4.1 + i) * (0.18 + cycle * 0.45);
+            const sc = 0.55 + cycle * 1.35;
+            puff.visible = true;
+            puff.position.set(px, py, pz);
+            puff.scale.setScalar(sc);
+            (puff.material as THREE.MeshBasicMaterial).opacity = Math.max(0, (1 - cycle) * 0.62);
+          }
+        }
+      }
+      for (let i = smokeIdx; i < smokePool.length; i++) {
+        smokePool[i].visible = false;
+      }
+
+      // 2) STRICT MIRROR: Real active SimProjectile meshes oriented along vel
+      const upVec = new THREE.Vector3(1, 0, 0);
+      const dirVec = new THREE.Vector3();
+      for (let i = 0; i < cur.projPool.length; i++) {
+        const mesh = cur.projPool[i];
+        const proj = snap.projectiles[i];
+        if (!proj) {
+          mesh.visible = false;
+          continue;
+        }
+        mesh.visible = true;
+        mesh.position.set(proj.pos.x, proj.pos.y, proj.pos.z);
+        dirVec.set(proj.vel.x, proj.vel.y, proj.vel.z);
+        if (dirVec.lengthSq() > 1e-4) {
+          dirVec.normalize();
+          mesh.quaternion.setFromUnitVectors(upVec, dirVec);
+        }
+        if (proj.kind === 'missile') {
+          mesh.scale.set(1.55, 0.55, 0.55);
+          (mesh.material as THREE.MeshBasicMaterial).color.setHex(
+            proj.team === 'blue' ? 0x38bdf8 : 0xf97316,
+          );
+        } else if (proj.kind === 'shell') {
+          mesh.scale.set(0.95, 0.42, 0.42);
+          (mesh.material as THREE.MeshBasicMaterial).color.setHex(0xfde047);
+        } else {
+          mesh.scale.set(1.85, 0.16, 0.16);
+          (mesh.material as THREE.MeshBasicMaterial).color.setHex(
+            proj.team === 'blue' ? 0x7dd3fc : 0xfb7185,
+          );
+        }
+      }
+
+      // 3) EVENT-DRIVEN FX strictly from emitted SimEvent[] log (muzzle, blast, shockwave, craters)
+      let muzzleIdx = 0;
+      let blastIdx = 0;
+      let ringIdx = 0;
+      let craterIdx = 0;
+      let recentExplosions = 0;
+      const fx = cur.fxPool;
+      if (fx) {
+        for (let i = 0; i < baked.events.length; i++) {
+          const ev = baked.events[i];
+          if (ev.t > localT) break;
+          const age = localT - ev.t;
+
+          if (ev.type === 'fire' && age <= 0.18 && muzzleIdx < fx.muzzles.length) {
+            const m = fx.muzzles[muzzleIdx++];
+            const u = age / 0.18;
+            m.visible = true;
+            m.position.set(ev.pos.x, ev.pos.y, ev.pos.z);
+            m.scale.setScalar((ev.projKind === 'tracer' ? 0.42 : 0.78) * (1 - u * 0.55));
+            (m.material as THREE.MeshBasicMaterial).opacity = (1 - u) * 0.92;
+          } else if (ev.type === 'hit' || ev.type === 'kill') {
+            const maxAge = ev.type === 'kill' ? 0.85 : 0.5;
+            if (age <= maxAge && blastIdx < fx.blasts.length) {
+              recentExplosions++;
+              const u = age / maxAge;
+              const b = fx.blasts[blastIdx++];
+              b.visible = true;
+              b.position.set(ev.pos.x, ev.pos.y + 0.15, ev.pos.z);
+              const baseR = ev.type === 'kill' ? 1.85 : ev.blockedByCover ? 0.42 : 0.95;
+              b.scale.setScalar(baseR * (0.45 + u * 1.15));
+              (b.material as THREE.MeshBasicMaterial).color.setHex(
+                u < 0.3 ? 0xfef08a : ev.type === 'kill' ? 0xf97316 : 0xfb923c,
+              );
+              (b.material as THREE.MeshBasicMaterial).opacity = Math.max(0, (1 - u) * 0.9);
+
+              if (!ev.blockedByCover && ringIdx < fx.rings.length) {
+                const r = fx.rings[ringIdx++];
+                const gY = sampleGroundHeight(baked.config.terrain, ev.pos.x, ev.pos.z);
+                r.visible = true;
+                r.position.set(ev.pos.x, gY + 0.04, ev.pos.z);
+                r.scale.setScalar((ev.type === 'kill' ? 2.8 : 1.5) * (0.25 + u * 1.25));
+                (r.material as THREE.MeshBasicMaterial).opacity = Math.max(0, (1 - u) * 0.78);
+              }
+            }
+            if (!ev.blockedByCover && ev.projKind !== 'tracer' && craterIdx < fx.craters.length) {
+              const c = fx.craters[craterIdx++];
+              const gY = sampleGroundHeight(baked.config.terrain, ev.pos.x, ev.pos.z);
+              c.visible = true;
+              c.position.set(ev.pos.x, gY + 0.02, ev.pos.z);
+              c.scale.setScalar(ev.type === 'kill' ? 1.35 : 0.8);
+            }
+          }
+        }
+        for (let i = muzzleIdx; i < fx.muzzles.length; i++) fx.muzzles[i].visible = false;
+        for (let i = blastIdx; i < fx.blasts.length; i++) fx.blasts[i].visible = false;
+        for (let i = ringIdx; i < fx.rings.length; i++) fx.rings[i].visible = false;
+        for (let i = craterIdx; i < fx.craters.length; i++) fx.craters[i].visible = false;
+      }
+
+      // 4) Event-Driven Director Camera (Unreal / TABS style)
+      const aspect = aspectOverride ?? (cur.camera.aspect || 16 / 9);
+      const obstacles = collectObstacleBounds(
+        cur.sandboxActors.filter((a) => a.handle.group.visible).map((a) => a.handle.group),
+      );
+      const finalCam = evaluateDirectorCamera({
+        baked,
+        preset: st.cameraPreset,
+        localT,
+        aspect,
+        monumentalLowAngle: st.monumentalAngle,
+        obstacles,
+      });
+
+      if (aspectOverride !== undefined || st.cameraPreset !== 'free') {
+        cur.controls.enabled = false;
+        cur.camera.aspect = aspect;
+        cur.camera.position.set(finalCam.shot.pos.x, finalCam.shot.pos.y, finalCam.shot.pos.z);
+        cur.camera.fov = finalCam.shot.fov;
+        cur.camera.updateProjectionMatrix();
+        cur.camera.lookAt(finalCam.shot.target.x, finalCam.shot.target.y, finalCam.shot.target.z);
+        cur.controls.target.set(finalCam.shot.target.x, finalCam.shot.target.y, finalCam.shot.target.z);
+      } else {
+        cur.controls.enabled = true;
+        cur.controls.update();
+      }
+
+      if (aspectOverride !== undefined) {
+        cur.renderer.render(cur.scene, cur.camera);
+      }
+
+      return {
+        shotLabel: finalCam.shotLabel,
+        hitStopActive: finalCam.hitStopActive,
+        flashAlpha: finalCam.flashAlpha,
+        camX: finalCam.shot.pos.x,
+        camY: finalCam.shot.pos.y,
+        zoom: 44 / Math.max(20, finalCam.shot.fov),
+        blueAlive: snap.blueAlive,
+        blueTotal: snap.blueTotal,
+        redAlive: snap.redAlive,
+        redTotal: snap.redTotal,
+        phase: snap.phase,
+        projectiles: snap.projectiles.length,
+        explosions: recentExplosions,
+        hasRecentHit: Boolean(finalCam.activeEvent && finalCam.activeEvent.type !== 'fire'),
+      };
+    };
+    stepSandboxAtRef.current = stepSandboxFrame;
+
     const tick = (nowMs: number) => {
       rafId = requestAnimationFrame(tick);
       const dt = Math.min(0.05, Math.max(0, (nowMs - lastMs) / 1000));
       lastMs = nowMs;
+
+      if (exportCancelRef.current) return;
 
       const cur = sceneRef.current;
       if (!cur) return;
@@ -421,198 +821,49 @@ export const StageLabPanel: React.FC<{
       }
       const localT = localTRef.current;
 
-      if (st.mode === 'sandbox' && cur.runner) {
-        const plan = st.sandboxPlan;
-        // Track hero + target live positions through hardened physics
-        let heroPos = { x: -7, y: 0, z: 0 };
-        let targetPos = { x: 4, y: 0, z: 0 };
-
-        // Evaluate camera shot first so hit-stop slow-mo warps the whole frame cleanly
-        for (const a of cur.sandboxActors) {
-          if (a.item.team === 'blue' && a.item.id === plan.primaryAttacker?.id) {
-            heroPos = { x: a.handle.group.position.x, y: a.handle.group.position.y, z: a.handle.group.position.z };
-          }
-          if (a.item.id === plan.primaryTarget?.id) {
-            targetPos = { x: a.handle.group.position.x, y: a.handle.group.position.y, z: a.handle.group.position.z };
-          }
-        }
-
-        const aspect = cur.camera.aspect || 16 / 9;
-        const preObstacles = collectObstacleBounds(
-          cur.sandboxActors
-            .filter((a) => a.handle.group.visible)
-            .map((a) => a.handle.group),
-        );
-        const preSubjects = cur.sandboxActors.map((a) => ({
-          x: a.handle.group.position.x,
-          y: a.handle.group.position.y,
-          z: a.handle.group.position.z,
-        }));
-        const camFrame = evaluateSandboxCamera({
-          plan,
-          preset: st.cameraPreset,
-          localT,
-          aspect,
-          heroPos,
-          targetPos,
-          monumentalLowAngle: st.monumentalAngle,
-          obstacles: preObstacles,
-          allSubjects: preSubjects,
+      if (st.mode === 'script' && cur.scriptRunner) {
+        cur.controls.enabled = false;
+        const sf = cur.scriptRunner.applyAt(localT, cur.camera, cur.scene, {
+          hemi: cur.hemi,
+          sun: cur.sun,
+          rim: cur.rim,
+          skyDome: cur.skyDome,
         });
-        const simT = camFrame.simTimeSec;
-
-        // Move units deterministically with layered standoff profiles, aircraft altitude, and obstacle/peer separation
-        const advanceT = Math.max(0, Math.min(plan.spec.durationSec, simT));
-        for (let i = 0; i < cur.sandboxActors.length; i++) {
-          const actor = cur.sandboxActors[i];
-          const grp = actor.handle.group;
-          actor.handle.update(simT);
-          updateFlagDecals(grp, simT);
-
-          const kind = combatClassToCampaignKind(actor.item.catalogId);
-          const profile = getStandoffProfile(kind);
-
-          if (actor.item.team === 'blue') {
-            if (profile.cruiseAltitude > 0) {
-              // Aircraft hold safe flyby cruise altitude above terrain/obstacles
-              const orbitX = actor.baseX + Math.sin(advanceT * 0.48 + i) * 4.5;
-              const orbitZ = actor.baseZ + Math.cos(advanceT * 0.36 + i) * 3.8;
-              const grounded = cur.runner.snapUnitToGround({ x: orbitX, y: 0, z: orbitZ }, 0);
-              const flyY = Math.max(grounded.y + profile.cruiseAltitude, profile.cruiseAltitude);
-              grp.position.set(orbitX, flyY, orbitZ);
-              grp.rotation.y = Math.atan2(-(targetPos.z - orbitZ), targetPos.x - orbitX);
-              actor.ring.position.set(orbitX, grounded.y + 0.025, orbitZ);
-            } else {
-              const dx = targetPos.x - actor.baseX;
-              const dz = targetPos.z - actor.baseZ;
-              const dist = Math.max(0.1, Math.hypot(dx, dz));
-              // Stop strictly at class standoff range (SAM/Artillery hold far back; Tanks halt on firing line; IFVs flank)
-              const holdRange = Math.max(profile.minStandoff, profile.preferredRange * 0.82);
-              const desiredAdvance =
-                dist > holdRange
-                  ? Math.min(dist - holdRange, advanceT * profile.moveSpeed * 0.42)
-                  : -Math.min(2.2, (holdRange - dist) * 0.45 * Math.min(1, advanceT * 0.6));
-              const flankLat =
-                kind === 'ifv' ? Math.sin(advanceT * 0.65 + i) * 1.4 : 0;
-              const perpX = -dz / dist;
-              const perpZ = dx / dist;
-              const raw = {
-                x: actor.baseX + (dx / dist) * desiredAdvance + perpX * flankLat,
-                y: 0,
-                z: actor.baseZ + (dz / dist) * desiredAdvance + perpZ * flankLat,
-              };
-              const grounded = cur.runner.snapUnitToGround(raw, 0);
-              let resolved = cur.runner.resolveUnitCollision(grounded, profile.collisionRadius);
-              // Deterministic peer separation so friendly/enemy units never overlap
-              for (let j = 0; j < cur.sandboxActors.length; j++) {
-                if (j === i || cur.sandboxActors[j].isDestructibleProp) continue;
-                const peer = cur.sandboxActors[j].handle.group.position;
-                const pdx = resolved.x - peer.x;
-                const pdz = resolved.z - peer.z;
-                const pd = Math.hypot(pdx, pdz);
-                const minSep = profile.collisionRadius + 1.35;
-                if (pd > 1e-4 && pd < minSep) {
-                  const push = (minSep - pd) * 0.55;
-                  resolved = {
-                    x: resolved.x + (pdx / pd) * push,
-                    y: resolved.y,
-                    z: resolved.z + (pdz / pd) * push,
-                  };
-                }
-              }
-              grp.position.set(resolved.x, resolved.y, resolved.z);
-              grp.rotation.y = Math.atan2(-(targetPos.z - resolved.z), targetPos.x - resolved.x);
-              actor.ring.position.set(resolved.x, resolved.y + 0.025, resolved.z);
-            }
-          } else if (actor.item.team === 'red') {
-            if (profile.cruiseAltitude > 0) {
-              const grounded = cur.runner.snapUnitToGround({ x: actor.baseX, y: 0, z: actor.baseZ }, 0);
-              const flyY = Math.max(grounded.y + profile.cruiseAltitude, profile.cruiseAltitude);
-              grp.position.set(actor.baseX, flyY, actor.baseZ);
-              grp.rotation.y = actor.baseYaw + Math.sin(simT * 0.7 + i) * 0.08;
-              actor.ring.position.set(actor.baseX, grounded.y + 0.025, actor.baseZ);
-            } else {
-              const grounded = cur.runner.snapUnitToGround({ x: actor.baseX, y: 0, z: actor.baseZ }, 0);
-              const resolved = cur.runner.resolveUnitCollision(grounded, profile.collisionRadius);
-              grp.position.set(resolved.x, resolved.y, resolved.z);
-              grp.rotation.y = actor.baseYaw + Math.sin(simT * 0.7 + i) * 0.06;
-              actor.ring.position.set(resolved.x, resolved.y + 0.025, resolved.z);
-            }
-          } else if (actor.isDestructibleProp) {
-            // Hide intact catalog prop on impact so StageRunner directional breach takes over seamlessly
-            const intactVisible = simT < plan.impactSec;
-            grp.visible = intactVisible;
-            actor.ring.visible = intactVisible;
-          }
+        uiThrottle += dt;
+        if (st.playing && uiThrottle > 0.065) {
+          uiThrottle = 0;
+          setScrubSec(localT);
+          setScriptHud({
+            sceneIdx: sf.sceneIdx,
+            sceneId: sf.sceneId,
+            totalScenes: cur.scriptRunner.timeline.scenes.length,
+            camMode: sf.camera.mode,
+            fov: sf.camera.fov,
+            voText: sf.voText ?? '',
+            captionPos: sf.captionPos,
+            flashAlpha: sf.flashAlpha,
+          });
+        } else if (!st.playing) {
+          setScriptHud((prev) =>
+            prev.sceneIdx === sf.sceneIdx &&
+            prev.camMode === sf.camera.mode &&
+            prev.fov === sf.camera.fov &&
+            Math.abs(prev.flashAlpha - sf.flashAlpha) < 0.02
+              ? prev
+              : {
+                  sceneIdx: sf.sceneIdx,
+                  sceneId: sf.sceneId,
+                  totalScenes: cur.scriptRunner!.timeline.scenes.length,
+                  camMode: sf.camera.mode,
+                  fov: sf.camera.fov,
+                  voText: sf.voText ?? '',
+                  captionPos: sf.captionPos,
+                  flashAlpha: sf.flashAlpha,
+                },
+          );
         }
-
-        // Step class-specific detachable part destruction rigs (pure f(t))
-        for (let i = 0; i < cur.destructionRigs.length; i++) {
-          const entry = cur.destructionRigs[i];
-          updateUnitDestructionRig(entry.rig, simT, entry.hitSec);
-        }
-
-        // Recompute real Box3 obstacle spheres for camera anti-clipping clearance
-        const obstacles = collectObstacleBounds(
-          cur.sandboxActors
-            .filter((a) => a.handle.group.visible)
-            .map((a) => a.handle.group),
-        );
-        cur.runner.setObstacles(obstacles);
-
-        // Update hero position for camera cut right after stepping units
-        if (plan.primaryAttacker) {
-          const heroActor = cur.sandboxActors.find((a) => a.item.id === plan.primaryAttacker?.id);
-          if (heroActor) {
-            const p = heroActor.handle.group.position;
-            heroPos = { x: p.x, y: p.y, z: p.z };
-          }
-        }
-        const finalSubjects = cur.sandboxActors.map((a) => ({
-          x: a.handle.group.position.x,
-          y: a.handle.group.position.y,
-          z: a.handle.group.position.z,
-        }));
-        const finalCam = evaluateSandboxCamera({
-          plan,
-          preset: st.cameraPreset,
-          localT,
-          aspect,
-          heroPos,
-          targetPos,
-          monumentalLowAngle: st.monumentalAngle,
-          obstacles,
-          allSubjects: finalSubjects,
-        });
-
-        cur.runner.step(simT);
-        for (let i = 0; i < cur.sandboxActors.length; i++) {
-          const actor = cur.sandboxActors[i];
-          if (actor.item.team !== 'prop') {
-            actor.ring.visible = actor.handle.group.visible;
-            actor.ring.position.set(
-              actor.handle.group.position.x,
-              Math.max(0.025, actor.handle.group.position.y > 0.5 ? 0.025 : actor.handle.group.position.y + 0.025),
-              actor.handle.group.position.z,
-            );
-          } else {
-            // Static obstacles: zero flags, zero poles, zero rings/health bars
-            actor.ring.visible = false;
-          }
-        }
-
-        // Hard/snappy beat-synced camera cuts (never lazy floating orbit unless Free Orbit)
-        if (st.cameraPreset !== 'free') {
-          cur.controls.enabled = false;
-          cur.camera.position.set(finalCam.shot.pos.x, finalCam.shot.pos.y, finalCam.shot.pos.z);
-          cur.camera.fov = finalCam.shot.fov;
-          cur.camera.updateProjectionMatrix();
-          cur.camera.lookAt(finalCam.shot.target.x, finalCam.shot.target.y, finalCam.shot.target.z);
-          cur.controls.target.set(finalCam.shot.target.x, finalCam.shot.target.y, finalCam.shot.target.z);
-        } else {
-          cur.controls.enabled = true;
-          cur.controls.update();
-        }
+      } else if (st.mode === 'sandbox' && cur.bakedSim) {
+        const finalCam = stepSandboxFrame(localT);
 
         // Throttled UI state sync (~15Hz) so React stays silky fast
         uiThrottle += dt;
@@ -630,6 +881,13 @@ export const StageLabPanel: React.FC<{
           setActiveShotLabel(finalCam.shotLabel);
           setHitStopUi(finalCam.hitStopActive);
           setFlashAlphaUi(finalCam.flashAlpha);
+          setHudStats({
+            blueAlive: finalCam.blueAlive,
+            blueTotal: finalCam.blueTotal,
+            redAlive: finalCam.redAlive,
+            redTotal: finalCam.redTotal,
+            phase: finalCam.phase,
+          });
         } else if (
           !st.playing &&
           (finalCam.shotLabel !== lastShotName ||
@@ -642,6 +900,13 @@ export const StageLabPanel: React.FC<{
           setActiveShotLabel(finalCam.shotLabel);
           setHitStopUi(finalCam.hitStopActive);
           setFlashAlphaUi(finalCam.flashAlpha);
+          setHudStats({
+            blueAlive: finalCam.blueAlive,
+            blueTotal: finalCam.blueTotal,
+            redAlive: finalCam.redAlive,
+            redTotal: finalCam.redTotal,
+            phase: finalCam.phase,
+          });
         }
       } else {
         cur.controls.enabled = true;
@@ -670,10 +935,14 @@ export const StageLabPanel: React.FC<{
 
     return () => {
       cancelAnimationFrame(rafId);
+      exportCancelRef.current?.();
+      exportCancelRef.current = null;
+      stepSandboxAtRef.current = null;
       window.removeEventListener('resize', onResize);
       const cur = sceneRef.current;
       if (cur) disposeActiveSceneObjects(cur);
       controls.dispose();
+      skyDome.dispose();
       groundGeo.dispose();
       groundMat.dispose();
       renderer.dispose();
@@ -681,15 +950,42 @@ export const StageLabPanel: React.FC<{
     };
   }, []);
 
-  // Apply style layer / skin preset live
+  // Apply locked lighting mood + gradient sky dome + horizon-matched fog + procedural ground texture live
   useEffect(() => {
     const cur = sceneRef.current;
     if (!cur) return;
+    const mood = LIGHTING_MOOD_PRESETS[lightingMood];
     const layer = DIORAMA_STYLE_LAYERS[activeStyleId];
-    cur.scene.background = new THREE.Color(layer.skyTopHex);
-    cur.scene.fog = new THREE.FogExp2(layer.fogHex, layer.fogDensity);
-    (cur.ground.material as THREE.MeshStandardMaterial).color.setHex(layer.groundTintHex);
-  }, [activeStyleId]);
+    cur.scene.background = new THREE.Color(mood.skyHorizonHex);
+    cur.scene.fog = new THREE.FogExp2(mood.skyHorizonHex, mood.fogDensity);
+    cur.skyDome.updateColors(mood.skyTopHex, mood.skyMidHex, mood.skyHorizonHex);
+    cur.hemi.color.setHex(mood.hemiSkyHex);
+    cur.hemi.groundColor.setHex(mood.hemiGroundHex);
+    cur.hemi.intensity = Math.max(1.1, mood.hemiIntensity);
+    cur.sun.color.setHex(mood.keyHex);
+    cur.sun.intensity = mood.keyIntensity;
+    cur.sun.position.set(mood.keyPos[0], mood.keyPos[1], mood.keyPos[2]);
+    cur.rim.color.setHex(mood.rimHex);
+    cur.rim.intensity = Math.max(0.9, mood.rimIntensity);
+    cur.rim.position.set(mood.rimPos[0], mood.rimPos[1], mood.rimPos[2]);
+
+    const gMat = cur.ground.material as THREE.MeshStandardMaterial;
+    const texKind =
+      mode === 'sandbox'
+        ? groundTextureKindForTerrain(sandbox.terrain)
+        : groundTextureKindForTerrain(activeStyleId.includes('desert') ? 'desert' : activeStyleId.includes('mud') ? 'mud' : 'tarmac');
+    gMat.map = createProceduralGroundTexture(texKind, 14);
+    gMat.color.setHex(
+      texKind === 'desert'
+        ? (lightingMood === 'night_tracer' ? 0x6b5a42 : 0xc6a575)
+        : texKind === 'mud'
+          ? (lightingMood === 'night_tracer' ? 0x433b33 : 0x6a5c49)
+          : texKind === 'tarmac'
+            ? (lightingMood === 'night_tracer' ? 0x313945 : 0x4d5561)
+            : layer.groundTintHex,
+    );
+    gMat.needsUpdate = true;
+  }, [lightingMood, activeStyleId, mode, sandbox.terrain]);
 
   // Swap single Inspector asset, Blast Demo, OR Battle Sandbox scene cleanly on the 1 canvas
   useEffect(() => {
@@ -699,6 +995,34 @@ export const StageLabPanel: React.FC<{
     disposeActiveSceneObjects(cur);
     setFlashAlphaUi(0);
     setHitStopUi(false);
+
+    if (mode === 'script' && scriptTimeline) {
+      localTRef.current = 0;
+      setScrubSec(0);
+      cur.ground.visible = false;
+      cur.grid.visible = false;
+      const runner = createSceneScriptRunner(scriptTimeline);
+      cur.scene.add(runner.group);
+      cur.scriptRunner = runner;
+      const firstFrame = runner.applyAt(0, cur.camera, cur.scene, {
+        hemi: cur.hemi,
+        sun: cur.sun,
+        rim: cur.rim,
+        skyDome: cur.skyDome,
+      });
+      setScriptHud({
+        sceneIdx: firstFrame.sceneIdx,
+        sceneId: firstFrame.sceneId,
+        totalScenes: scriptTimeline.scenes.length,
+        camMode: firstFrame.camera.mode,
+        fov: firstFrame.camera.fov,
+        voText: firstFrame.voText ?? '',
+        captionPos: firstFrame.captionPos,
+        flashAlpha: firstFrame.flashAlpha,
+      });
+      cur.renderer.render(cur.scene, cur.camera);
+      return;
+    }
 
     if (mode === 'sandbox') {
       const plan = sandboxPlan;
@@ -771,6 +1095,8 @@ export const StageLabPanel: React.FC<{
       // Deterministic 6-pass Box3 overlap relaxation into clear tactical lanes
       // (Blue x <= -6, Center obstacles x in [-1.2, +1.2], Red x >= +6)
       const relaxed = relaxSandboxPositions(rawRadii, sandbox.seed, 6);
+      // Build deterministic fixed-timestep (1/60s) battle timeline from relaxed real positions/radii
+      const overrides: Record<string, SimSpawnOverride> = {};
       for (const rel of relaxed) {
         const actor = actors.find((a) => a.item.id === rel.id);
         if (!actor) continue;
@@ -780,117 +1106,134 @@ export const StageLabPanel: React.FC<{
         actor.handle.group.position.z = rel.z;
         actor.ring.position.x = rel.x;
         actor.ring.position.z = rel.z;
-      }
-
-      // Bind live world-space weapon hardpoint & rear backblast anchor from primary attacker mesh
-      const liveImpacts = plan.impacts.map((imp, idx) => {
-        if (idx !== 0 || !plan.primaryAttacker) return imp;
-        const heroActor = actors.find((a) => a.item.id === plan.primaryAttacker?.id);
-        if (!heroActor) return imp;
-        const cls = resolveCombatClass(heroActor.item.catalogId);
-        const isSamTel = cls === 'sam_tel';
-        const muzzle = getWorldWeaponAnchor(
-          heroActor.handle.group,
-          heroActor.item.catalogId,
-          isSamTel ? 'tube' : 'muzzle',
-          0,
-        );
-        const backblast = isSamTel
-          ? getWorldWeaponAnchor(heroActor.handle.group, heroActor.item.catalogId, 'backblast', 0)
-          : undefined;
-        return {
-          ...imp,
-          launchOrigin: muzzle.pos,
-          backblastOrigin: backblast?.pos,
-          launchUpwardArc: isSamTel,
+        const measured =
+          actor.item.team !== 'prop'
+            ? measureLocalMuzzle(actor.handle.group, actor.item.catalogId)
+            : null;
+        overrides[rel.id] = {
+          x: rel.x,
+          z: rel.z,
+          radius: rel.radius,
+          muzzleOffset: measured?.offset,
+          muzzleDirLocal: measured?.dir,
         };
-      });
+      }
 
-      // Wire physical transport-exit spawns so infantry disembark from same-team IFVs/APCs/halftracks/aircraft
-      const transportDrops: StageTransportDrop[] = [];
-      for (const actor of actors) {
-        if (actor.item.team === 'prop') continue;
-        const actorClass = resolveCombatClass(actor.item.catalogId);
-        if (actorClass !== 'infantry') continue;
-        const carrier = actors.find((cand) => {
-          if (cand === actor || cand.item.team !== actor.item.team) return false;
-          const cc = resolveCombatClass(cand.item.catalogId);
-          return cc === 'ifv' || cc === 'aircraft' || cand.item.catalogId.includes('halftrack') || cand.item.catalogId.includes('apc');
-        });
-        if (!carrier) continue;
-        const carrierY = resolveCombatClass(carrier.item.catalogId) === 'aircraft' ? 3.2 : 0.45;
-        transportDrops.push({
-          id: `drop_${actor.item.id}`,
-          object: actor.handle.group,
-          dropSec: 0.65,
-          landSec: 2.1,
-          getCarrierPos: () => ({
-            x: carrier.handle.group.position.x,
-            y: Math.max(carrierY, carrier.handle.group.position.y + 0.35),
-            z: carrier.handle.group.position.z,
+      const bakedSim = bakeBattleSimTimeline(sandbox, overrides, 2);
+
+      // Pooled Three.js projectile & event-driven FX meshes (strictly read from SimProjectile / SimEvent)
+      const projGeo = new THREE.BoxGeometry(0.55, 0.55, 0.55);
+      const projPool: THREE.Mesh[] = [];
+      for (let i = 0; i < 40; i++) {
+        const mat = new THREE.MeshBasicMaterial({ color: 0xfde047 });
+        const m = new THREE.Mesh(projGeo, mat);
+        m.visible = false;
+        m.userData.excludeFromBounds = true;
+        root.add(m);
+        projPool.push(m);
+      }
+
+      const puffGeo = new THREE.IcosahedronGeometry(0.55, 0);
+      const ringGeoFx = new THREE.RingGeometry(0.55, 0.85, 18);
+      ringGeoFx.rotateX(-Math.PI / 2);
+      const craterGeo = new THREE.CircleGeometry(0.95, 14);
+      craterGeo.rotateX(-Math.PI / 2);
+
+      const muzzles: THREE.Mesh[] = [];
+      for (let i = 0; i < 20; i++) {
+        const m = new THREE.Mesh(
+          puffGeo,
+          new THREE.MeshBasicMaterial({ color: 0xfef08a, transparent: true, opacity: 0.9 }),
+        );
+        m.visible = false;
+        m.userData.excludeFromBounds = true;
+        root.add(m);
+        muzzles.push(m);
+      }
+
+      const blasts: THREE.Mesh[] = [];
+      for (let i = 0; i < 24; i++) {
+        const m = new THREE.Mesh(
+          puffGeo,
+          new THREE.MeshBasicMaterial({ color: 0xf97316, transparent: true, opacity: 0.9 }),
+        );
+        m.visible = false;
+        m.userData.excludeFromBounds = true;
+        root.add(m);
+        blasts.push(m);
+      }
+
+      const rings: THREE.Mesh[] = [];
+      for (let i = 0; i < 24; i++) {
+        const m = new THREE.Mesh(
+          ringGeoFx,
+          new THREE.MeshBasicMaterial({
+            color: 0xfdba74,
+            transparent: true,
+            opacity: 0.78,
+            side: THREE.DoubleSide,
+            polygonOffset: true,
+            polygonOffsetFactor: -3,
+            polygonOffsetUnits: -3,
           }),
-          landingPos: { x: actor.baseX, y: 0, z: actor.baseZ },
-        });
+        );
+        m.visible = false;
+        m.userData.excludeFromBounds = true;
+        root.add(m);
+        rings.push(m);
       }
 
-      const initialObstacles = collectObstacleBounds(actors.map((a) => a.handle.group));
-      const runner = createStageRunner({
-        spec: plan.spec,
-        alphaDoctrine: sandbox.blueDoctrine,
-        betaDoctrine: sandbox.redDoctrine,
-        units: plan.campaignUnits,
-        objectives: plan.objectives,
-        impacts: liveImpacts,
-        transportDrops,
-        aspect: cur.camera.aspect || 16 / 9,
-        monumentalLowAngle: monumentalAngle,
-        obstacles: initialObstacles,
-      });
-
-      // Ground actors cleanly onto hardened terrain, register directional breach & detachable part rigs
-      for (const actor of actors) {
-        const kind = combatClassToCampaignKind(actor.item.catalogId);
-        const profile = getStandoffProfile(kind);
-        const grounded = runner.snapUnitToGround({ x: actor.baseX, y: 0, z: actor.baseZ }, 0);
-        const posY =
-          profile.cruiseAltitude > 0
-            ? Math.max(grounded.y + profile.cruiseAltitude, profile.cruiseAltitude)
-            : grounded.y;
-        actor.handle.group.position.set(grounded.x, posY, grounded.z);
-        actor.ring.position.set(grounded.x, grounded.y + 0.025, grounded.z);
-
-        if (actor.isDestructibleProp) {
-          runner.registerDirectionalBreach({
-            center: { x: grounded.x, y: grounded.y, z: grounded.z },
-            size: { x: 2.3, y: 2.2, z: 2.4 },
-            incomingWorldDir: { x: 1, y: 0, z: 0 },
-            colorHex: 0x7c8691,
-            impactSec: plan.impactSec,
-            seed: sandbox.seed + 13,
-          });
-        }
-
-        if (actor.item.team === 'red') {
-          const rig = createUnitDestructionRig({
-            unitGroup: actor.handle.group,
-            combatClass: resolveCombatClass(actor.item.catalogId),
-            incomingWorldDir: { x: 1, y: -0.15, z: 0 },
-            unitYawRad: actor.baseYaw,
-            seed: sandbox.seed + 29,
-          });
-          destructionRigs.push({ rig, hitSec: plan.impactSec + 0.08 });
-        }
+      const craters: THREE.Mesh[] = [];
+      for (let i = 0; i < 24; i++) {
+        const m = new THREE.Mesh(
+          craterGeo,
+          new THREE.MeshBasicMaterial({
+            color: 0x161412,
+            transparent: true,
+            opacity: 0.72,
+            polygonOffset: true,
+            polygonOffsetFactor: -2,
+            polygonOffsetUnits: -2,
+          }),
+        );
+        m.visible = false;
+        m.userData.excludeFromBounds = true;
+        root.add(m);
+        craters.push(m);
       }
 
-      runner.setObstacles(collectObstacleBounds(actors.map((a) => a.handle.group)));
-      cur.scene.add(root, runner.group);
+      const smokes: THREE.Mesh[] = [];
+      for (let i = 0; i < 36; i++) {
+        const m = new THREE.Mesh(
+          puffGeo,
+          new THREE.MeshBasicMaterial({ color: 0x1e2228, transparent: true, opacity: 0.55 }),
+        );
+        m.visible = false;
+        m.userData.excludeFromBounds = true;
+        root.add(m);
+        smokes.push(m);
+      }
+
+      cur.scene.add(root);
       cur.sandboxRoot = root;
       cur.sandboxActors = actors;
       cur.destructionRigs = destructionRigs;
-      cur.runner = runner;
+      cur.bakedSim = bakedSim;
+      cur.projPool = projPool;
+      cur.fxPool = { muzzles, blasts, rings, craters, smokes };
+
+      const fin = bakedSim.finalState;
+      setHudStats({
+        blueAlive: fin.blueTotal,
+        blueTotal: fin.blueTotal,
+        redAlive: fin.redTotal,
+        redTotal: fin.redTotal,
+        phase: 'opening',
+      });
       setBattleOutcome(
-        `${runner.battle.winner.toUpperCase()} (${runner.battle.alphaAlive}B vs ${runner.battle.betaAlive}R · ${runner.battle.orders.length} AI orders)`,
+        `${fin.phase.replace(/_/g, ' ').toUpperCase()} (${fin.blueAlive}B vs ${fin.redAlive}R · ${bakedSim.events.length} events)`,
       );
+      stepSandboxAtRef.current?.(0);
       return;
     }
 
@@ -986,6 +1329,44 @@ export const StageLabPanel: React.FC<{
     }
 
     // Inspector mode: single active asset
+    // Inspector mode: imported local .glb override OR single catalog asset
+    if (importedGlbName && importedGlbGroupRef.current) {
+      const glbGroup = importedGlbGroupRef.current;
+      glbGroup.position.set(0, 0, 0);
+      cur.scene.add(glbGroup);
+      cur.activeAsset = {
+        id: `imported:${importedGlbName}`,
+        category: 'ground',
+        era: 'modern',
+        group: glbGroup,
+        monumentalEligible: false,
+        update: () => {},
+        dispose: () => {
+          // Keep importedGlbGroupRef alive until user clears or imports a new file
+        },
+      };
+      setIsEligible(false);
+      const box = new THREE.Box3().setFromObject(glbGroup);
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const radius = Math.max(0.8, size.length() * 0.5);
+      const dist = Math.max(4.5, radius * 2.45);
+      const elev = monumentalAngle ? 0.24 : 0.42;
+      cur.camera.fov = 42;
+      cur.camera.updateProjectionMatrix();
+      cur.camera.position.set(
+        center.x + Math.cos(0.65) * dist,
+        center.y + Math.sin(elev) * dist,
+        center.z + Math.sin(0.65) * dist,
+      );
+      cur.controls.target.copy(center);
+      cur.controls.update();
+      const exGlb = prepareExplodedView(glbGroup);
+      explodedHandleRef.current = exGlb;
+      if (explodeAmt > 0) applyExplodedView(exGlb, explodeAmt);
+      return;
+    }
+
     if (!selectedId) return;
     const handle = createCatalogAsset(selectedId);
     handle.group.position.set(0, 0, 0);
@@ -1023,7 +1404,47 @@ export const StageLabPanel: React.FC<{
     );
     cur.controls.target.copy(center);
     cur.controls.update();
-  }, [mode, selectedId, blastDemo, monumentalAngle, styleId, camoPreset, blueCountry, redCountry, sandbox, sandboxPlan]);
+    const exHandle = prepareExplodedView(handle.group);
+    explodedHandleRef.current = exHandle;
+    if (explodeAmt > 0) applyExplodedView(exHandle, explodeAmt);
+  }, [mode, selectedId, blastDemo, monumentalAngle, styleId, camoPreset, blueCountry, redCountry, sandbox, sandboxPlan, scriptTimeline, importedGlbName]);
+
+  // Live Explode 0-100% cutaway slider (zero scene teardown)
+  useEffect(() => {
+    const eh = explodedHandleRef.current;
+    if (!eh || mode !== 'inspector') return;
+    applyExplodedView(eh, explodeAmt);
+  }, [explodeAmt, mode]);
+
+  const handleImportGlbFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportedGlbError(null);
+    try {
+      const loaded = await loadHeroGlbFromFile(file, 3.6, 0);
+      if (importedGlbGroupRef.current) {
+        importedGlbGroupRef.current.parent?.remove(importedGlbGroupRef.current);
+        disposeGlbGroup(importedGlbGroupRef.current);
+      }
+      importedGlbGroupRef.current = loaded;
+      setBlastDemo(false);
+      setMode('inspector');
+      setImportedGlbName(file.name);
+    } catch (err) {
+      setImportedGlbError(err instanceof Error ? err.message : 'Failed to parse .glb');
+    }
+  };
+
+  const handleClearImportedGlb = () => {
+    if (importedGlbGroupRef.current) {
+      importedGlbGroupRef.current.parent?.remove(importedGlbGroupRef.current);
+      disposeGlbGroup(importedGlbGroupRef.current);
+      importedGlbGroupRef.current = null;
+    }
+    setImportedGlbName(null);
+    setImportedGlbError(null);
+  };
 
   // Sandbox placement helpers
   const placeAssetAt = (x: number, z: number) => {
@@ -1080,6 +1501,150 @@ export const StageLabPanel: React.FC<{
     } catch {
       setCopyStatus('error');
       window.setTimeout(() => setCopyStatus('idle'), 2500);
+    }
+  };
+
+  const handleDirectExportMp4 = async () => {
+    const cur = sceneRef.current;
+    if (!cur || exportState.active) return;
+
+    const isScriptMode = mode === 'script' && Boolean(cur.scriptRunner && scriptTimeline);
+    const stepFn = stepSandboxAtRef.current;
+    if (!isScriptMode && (!stepFn || !cur.bakedSim)) return;
+
+    const prevPlaying = playing;
+    const prevPixelRatio = cur.renderer.getPixelRatio();
+    const prevAspect = cur.camera.aspect;
+    const sizeVec = new THREE.Vector2();
+    cur.renderer.getSize(sizeVec);
+    const prevW = Math.max(2, Math.round(sizeVec.x));
+    const prevH = Math.max(2, Math.round(sizeVec.y));
+
+    const exportW = 720;
+    const exportH = 1280;
+    const fps = 30;
+    const totalFrames = Math.max(1, Math.round(activeDuration * fps));
+    const scenarioId: ScenarioId =
+      sandbox.terrain === 'ocean'
+        ? 'hormuz'
+        : sandbox.terrain === 'snow_ridges'
+          ? 'antarctica'
+          : sandbox.terrain === 'runway_tarmac'
+            ? 'city_skyline'
+            : 'ladakh';
+    const exportTitle = isScriptMode ? scriptTimeline!.script.title : sandbox.title;
+
+    setPlaying(false);
+    setExportState({ active: true, pct: 0, status: 'Preparing 9:16 MP4...' });
+
+    try {
+      cur.renderer.setPixelRatio(1);
+      cur.renderer.setSize(exportW, exportH, false);
+      cur.camera.aspect = exportW / exportH;
+      cur.camera.updateProjectionMatrix();
+      let recT = 0;
+
+      const { promise, cancel } = recordDeterministicClip({
+        canvas: cur.renderer.domElement,
+        scenarioId,
+        scenarioName: exportTitle,
+        cameraMode: 'PAN_CLASH',
+        autoCaptured: false,
+        fps,
+        totalFrames,
+        stepAndRenderFrame: (fixedDt) => {
+          if (isScriptMode && cur.scriptRunner) {
+            const sf = cur.scriptRunner.applyAt(recT, cur.camera, cur.scene, {
+              hemi: cur.hemi,
+              sun: cur.sun,
+              rim: cur.rim,
+              skyDome: cur.skyDome,
+            });
+            cur.renderer.render(cur.scene, cur.camera);
+            recT += fixedDt;
+            return {
+              camX: Number(sf.camera.pos[0].toFixed(2)),
+              camY: Number(sf.camera.pos[1].toFixed(2)),
+              zoom: Number((44 / Math.max(18, sf.camera.fov)).toFixed(2)),
+              blueAlive: sf.entities.filter((e) => e.team === 'blue').length,
+              redAlive: sf.entities.filter((e) => e.team === 'red').length,
+              projectiles: sf.projectiles.length,
+              explosions: sf.explosions.length,
+              sequencePhase: sf.explosions.length > 0 ? 'ACT4_OBLITERATION' : 'ACT3_REENTRY',
+              heroCutscene: 'IDLE',
+              sfxCues: sf.explosions.length > 0 ? ['explosion'] : undefined,
+            };
+          }
+          const snap = stepFn!(recT, exportW / exportH);
+          recT += fixedDt;
+          return {
+            camX: Number(snap.camX.toFixed(2)),
+            camY: Number(snap.camY.toFixed(2)),
+            zoom: Number(snap.zoom.toFixed(2)),
+            blueAlive: snap.blueAlive,
+            redAlive: snap.redAlive,
+            projectiles: snap.projectiles,
+            explosions: snap.explosions,
+            sequencePhase: snap.phase === 'opening' ? 'ACT3_REENTRY' : 'ACT4_OBLITERATION',
+            heroCutscene: 'IDLE',
+            sfxCues: snap.hasRecentHit ? ['explosion'] : undefined,
+          };
+        },
+        onProgress: (progress, frameIdx, frames) => {
+          setExportState({
+            active: true,
+            pct: Math.round(progress * 100),
+            status: `Encoding ${frameIdx + 1}/${frames}`,
+          });
+        },
+      });
+      exportCancelRef.current = cancel;
+
+      const clip = await promise;
+      const slug = (exportTitle || 'scene_script')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_|_$/g, '');
+      const a = document.createElement('a');
+      a.href = clip.url;
+      a.download = `${slug || 'sandbox_battle'}_9x16.${clip.extension}`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+
+      setExportState({
+        active: false,
+        pct: 100,
+        status: `Saved .${clip.extension.toUpperCase()} (${(clip.sizeBytes / 1024 / 1024).toFixed(1)} MB)`,
+      });
+      window.setTimeout(() => {
+        setExportState((s) => (s.active ? s : { active: false, pct: 0, status: '' }));
+      }, 4500);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Export failed';
+      setExportState({
+        active: false,
+        pct: 0,
+        status: msg === 'Recording cancelled' ? 'Export cancelled' : msg,
+      });
+    } finally {
+      exportCancelRef.current = null;
+      cur.renderer.setPixelRatio(prevPixelRatio);
+      cur.renderer.setSize(prevW, prevH, false);
+      cur.camera.aspect = prevAspect;
+      cur.camera.updateProjectionMatrix();
+      if (isScriptMode && cur.scriptRunner) {
+        cur.scriptRunner.applyAt(localTRef.current, cur.camera, cur.scene, {
+          hemi: cur.hemi,
+          sun: cur.sun,
+          rim: cur.rim,
+          skyDome: cur.skyDome,
+        });
+      } else if (stepFn) {
+        stepFn(localTRef.current);
+      }
+      cur.renderer.render(cur.scene, cur.camera);
+      setPlaying(prevPlaying);
     }
   };
 
@@ -1168,6 +1733,7 @@ export const StageLabPanel: React.FC<{
                 type="button"
                 onClick={() => {
                   setPasteOpen((v) => !v);
+                  setScriptOpen(false);
                   setPasteFeedback(null);
                 }}
                 className={`text-[11px] font-semibold px-2 py-1 rounded border transition ${
@@ -1177,6 +1743,21 @@ export const StageLabPanel: React.FC<{
                 }`}
               >
                 Paste &amp; Run JSON
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setScriptOpen((v) => !v);
+                  setPasteOpen(false);
+                  setScriptFeedback(null);
+                }}
+                className={`text-[11px] font-semibold px-2 py-1 rounded border transition ${
+                  scriptOpen
+                    ? 'bg-fuchsia-600 text-white border-fuchsia-400'
+                    : 'bg-slate-800 text-fuchsia-200 border-fuchsia-500/40 hover:bg-slate-700'
+                }`}
+              >
+                Paste SceneScript (3-12 scenes)
               </button>
               <button
                 type="button"
@@ -1202,6 +1783,24 @@ export const StageLabPanel: React.FC<{
                     ? 'Copy Failed'
                     : 'Copy Stage JSON'}
               </button>
+              <button
+                type="button"
+                onClick={exportState.active ? () => exportCancelRef.current?.() : handleDirectExportMp4}
+                className={`text-[11px] font-semibold px-2.5 py-1 rounded border transition ${
+                  exportState.active
+                    ? 'bg-amber-600 hover:bg-amber-500 text-white border-amber-400'
+                    : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
+                }`}
+              >
+                {exportState.active
+                  ? `Cancel (${exportState.pct}%)`
+                  : 'Export 9:16 MP4'}
+              </button>
+              {exportState.status && (
+                <span className="text-[10px] font-mono text-emerald-300">
+                  {exportState.status}
+                </span>
+              )}
               {onSendToExport && (
                 <button
                   type="button"
@@ -1221,11 +1820,50 @@ export const StageLabPanel: React.FC<{
                       durationSec: sandbox.durationSec,
                     });
                   }}
-                  className="text-[11px] font-semibold px-2.5 py-1 rounded border bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400 transition"
+                  className="text-[11px] font-semibold px-2.5 py-1 rounded border bg-slate-800 hover:bg-slate-700 text-emerald-200 border-emerald-500/40 transition"
                 >
-                  Export 9:16 MP4
+                  VO/Captions Studio
                 </button>
               )}
+            </>
+          ) : mode === 'script' ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setScriptOpen((v) => !v)}
+                className={`text-[11px] font-semibold px-2 py-1 rounded border transition ${
+                  scriptOpen
+                    ? 'bg-fuchsia-600 text-white border-fuchsia-400'
+                    : 'bg-slate-800 text-fuchsia-200 border-fuchsia-500/40 hover:bg-slate-700'
+                }`}
+              >
+                Paste SceneScript (3-12 scenes)
+              </button>
+              <button
+                type="button"
+                onClick={exportState.active ? () => exportCancelRef.current?.() : handleDirectExportMp4}
+                className={`text-[11px] font-semibold px-2.5 py-1 rounded border transition ${
+                  exportState.active
+                    ? 'bg-amber-600 hover:bg-amber-500 text-white border-amber-400'
+                    : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
+                }`}
+              >
+                {exportState.active
+                  ? `Cancel (${exportState.pct}%)`
+                  : 'Export 9:16 MP4'}
+              </button>
+              {exportState.status && (
+                <span className="text-[10px] font-mono text-emerald-300">
+                  {exportState.status}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setMode('sandbox')}
+                className="text-[11px] px-2 py-1 rounded bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-200"
+              >
+                Back to Sandbox
+              </button>
             </>
           ) : (
             <button
@@ -1279,16 +1917,17 @@ export const StageLabPanel: React.FC<{
               <button
                 type="button"
                 onClick={() => {
-                  const res = parseUniversalStageInput(pasteText);
-                  if (!res.ok) {
-                    setPasteFeedback({ kind: 'err', msg: res.error });
+                  const res = parseStageScriptToSandbox(pasteText);
+                  if (!res.config) {
+                    setPasteFeedback({ kind: 'err', msg: res.error ?? 'Invalid script JSON.' });
                     return;
                   }
-                  setSandbox(res.sandbox);
-                  setStyleId(res.sandbox.styleLayer);
-                  if (res.kind === 'manifest') {
-                    setLastPastedManifest(JSON.stringify(res.raw, null, 2));
-                  } else {
+                  setSandbox(res.config);
+                  setStyleId(res.config.styleLayer);
+                  try {
+                    const rawObj = JSON.parse(pasteText.trim()) as { beats?: unknown };
+                    setLastPastedManifest(Array.isArray(rawObj?.beats) ? pasteText.trim() : null);
+                  } catch {
                     setLastPastedManifest(null);
                   }
                   localTRef.current = 0;
@@ -1296,38 +1935,45 @@ export const StageLabPanel: React.FC<{
                   setPlaying(true);
                   setPasteFeedback({
                     kind: 'ok',
-                    msg: res.notes.join(' ') || `Loaded ${res.kind}.`,
+                    msg:
+                      res.warnings?.join(' | ') ||
+                      `Loaded "${res.config.title}" (${res.config.items.length} items).`,
                   });
                 }}
                 className="px-3 py-1 rounded bg-violet-600 hover:bg-violet-500 text-white font-semibold"
               >
-                Run in Sandbox
+                Paste &amp; Run
               </button>
               {onSendToExport && (
                 <button
                   type="button"
                   onClick={() => {
-                    const res = parseUniversalStageInput(pasteText);
-                    if (!res.ok) {
-                      setPasteFeedback({ kind: 'err', msg: res.error });
+                    const res = parseStageScriptToSandbox(pasteText);
+                    if (!res.config) {
+                      setPasteFeedback({ kind: 'err', msg: res.error ?? 'Invalid script JSON.' });
                       return;
                     }
-                    const compiled = compileSandboxPlan(res.sandbox);
-                    const manifestJson =
-                      res.kind === 'manifest'
-                        ? JSON.stringify(res.raw, null, 2)
-                        : buildSandboxManifestJson(res.sandbox, compiled);
+                    const compiled = compileSandboxPlan(res.config);
+                    let manifestJson = buildSandboxManifestJson(res.config, compiled);
+                    try {
+                      const rawObj = JSON.parse(pasteText.trim()) as { beats?: unknown };
+                      if (Array.isArray(rawObj?.beats)) {
+                        manifestJson = pasteText.trim();
+                      }
+                    } catch {
+                      // fallback to compiled manifest
+                    }
                     onSendToExport({
-                      sandbox: res.sandbox,
+                      sandbox: res.config,
                       manifestJson,
-                      stageSpecJson: buildStageExportJson(res.sandbox, compiled, null),
-                      title: res.title,
-                      durationSec: res.sandbox.durationSec,
+                      stageSpecJson: buildStageExportJson(res.config, compiled, null),
+                      title: res.config.title,
+                      durationSec: res.config.durationSec,
                     });
                   }}
                   className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
                 >
-                  Parse &amp; Export MP4
+                  Parse &amp; Open Studio
                 </button>
               )}
             </div>
@@ -1344,8 +1990,93 @@ export const StageLabPanel: React.FC<{
         </div>
       )}
 
+      {/* SceneScriptV2 Sequencer Drawer (3–12 JSON scenes stitched on 1 canvas) */}
+      {(mode === 'sandbox' || mode === 'script') && scriptOpen && (
+        <div className="flex flex-col gap-2 px-3 py-2 border-b border-fuchsia-500/35 bg-slate-950/95 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-fuchsia-200">
+              Paste SceneScript (3-12 scenes) — SceneScriptV2 JSON Sequencer
+            </span>
+            <button
+              type="button"
+              onClick={() => setScriptOpen(false)}
+              className="text-[11px] text-slate-400 hover:text-white"
+            >
+              Close
+            </button>
+          </div>
+          <textarea
+            value={scriptText}
+            onChange={(e) => setScriptText(e.target.value)}
+            rows={6}
+            placeholder='{ "title": "...", "aspectRatio": "9:16", "flags": { "blue": "IN", "red": "RU" }, "scenes": [ ... ] }'
+            className="w-full rounded border border-slate-700 bg-black/75 p-2 font-mono text-[11px] text-slate-100 outline-none focus:border-fuchsia-400"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const res = parseSceneScriptV2(scriptText);
+                  if (!res.timeline || !res.script) {
+                    setScriptFeedback({ kind: 'err', msg: res.error ?? 'Invalid SceneScriptV2.' });
+                    return;
+                  }
+                  setScriptTimeline(res.timeline);
+                  setMode('script');
+                  localTRef.current = 0;
+                  setScrubSec(0);
+                  setPlaying(true);
+                  setScriptFeedback({
+                    kind: 'ok',
+                    msg:
+                      res.warnings.length > 0
+                        ? `Loaded "${res.script.title}" (${res.script.scenes.length} scenes, ${res.timeline.totalDurationSec.toFixed(1)}s) · ${res.warnings[0]}`
+                        : `Loaded "${res.script.title}" (${res.script.scenes.length} scenes, ${res.timeline.totalDurationSec.toFixed(1)}s).`,
+                  });
+                }}
+                className="px-3 py-1 rounded bg-fuchsia-600 hover:bg-fuchsia-500 text-white font-semibold"
+              >
+                Run SceneScript
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const json = JSON.stringify(EXAMPLE_SCENE_SCRIPT_V2, null, 2);
+                  setScriptText(json);
+                  const res = parseSceneScriptV2(json);
+                  if (res.timeline) {
+                    setScriptTimeline(res.timeline);
+                    setMode('script');
+                    localTRef.current = 0;
+                    setScrubSec(0);
+                    setPlaying(true);
+                    setScriptFeedback({
+                      kind: 'ok',
+                      msg: `Loaded 4-scene demo (${res.timeline.totalDurationSec.toFixed(1)}s).`,
+                    });
+                  }
+                }}
+                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium"
+              >
+                Load 4-Scene Demo
+              </button>
+            </div>
+            {scriptFeedback && (
+              <span
+                className={`text-[11px] font-medium ${
+                  scriptFeedback.kind === 'ok' ? 'text-emerald-300' : 'text-rose-300'
+                }`}
+              >
+                {scriptFeedback.msg}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Era Filter Bar (shared across Inspector & Sandbox asset picker) */}
-      {(mode === 'sandbox' ? showBuilder : !blastDemo) && (
+      {mode !== 'script' && (mode === 'sandbox' ? showBuilder : !blastDemo) && (
         <div className="flex flex-wrap items-center gap-1 px-3 py-1.5 border-b border-slate-800 bg-slate-950/75 text-xs">
           <span className="text-[10px] uppercase tracking-wider text-slate-500 mr-1">
             Era
@@ -1462,6 +2193,49 @@ export const StageLabPanel: React.FC<{
             </>
           )}
 
+          <input
+            ref={glbInputRef}
+            type="file"
+            accept=".glb,.gltf"
+            onChange={handleImportGlbFile}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => glbInputRef.current?.click()}
+            className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 border border-emerald-400/70 text-white font-semibold"
+            title="Preview any local Sketchfab CC BY .glb model with cel-ink shading"
+          >
+            Import .glb
+          </button>
+          {importedGlbName && (
+            <button
+              type="button"
+              onClick={handleClearImportedGlb}
+              className="px-2 py-1 rounded bg-slate-800 border border-emerald-500/40 text-emerald-200 hover:bg-slate-700"
+              title="Clear imported .glb and return to catalog"
+            >
+              {importedGlbName} ×
+            </button>
+          )}
+          {importedGlbError && (
+            <span className="text-[11px] text-rose-300">{importedGlbError}</span>
+          )}
+
+          <label className="flex items-center gap-1.5 text-amber-200" title="Explode parts outward (0-100%)">
+            <span>Explode</span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={Math.round(explodeAmt * 100)}
+              onChange={(e) => setExplodeAmt(Number(e.target.value) / 100)}
+              className="w-20 accent-amber-400"
+            />
+            <span className="font-mono w-8">{Math.round(explodeAmt * 100)}%</span>
+          </label>
+
           <label className="flex items-center gap-1 ml-auto text-slate-300 cursor-pointer">
             <input
               type="checkbox"
@@ -1480,15 +2254,30 @@ export const StageLabPanel: React.FC<{
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={sandbox.terrain}
-              onChange={(e) =>
-                setSandbox((p) => ({ ...p, terrain: e.target.value as TerrainHeightKind }))
-              }
+              onChange={(e) => {
+                const nextTerrain = e.target.value as TerrainHeightKind;
+                setSandbox((p) => ({ ...p, terrain: nextTerrain }));
+                setLightingMood(defaultMoodForTerrain(nextTerrain));
+              }}
               className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-100"
               title="Terrain"
             >
               {TERRAIN_OPTIONS.map((t) => (
                 <option key={t.id} value={t.id}>
                   Terrain: {t.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={lightingMood}
+              onChange={(e) => setLightingMood(e.target.value as LightingMoodId)}
+              className="bg-slate-950 border border-violet-700/70 rounded px-2 py-1 text-violet-200"
+              title="Lighting Mood Preset"
+            >
+              {LIGHTING_MOOD_LIST.map((m) => (
+                <option key={m.id} value={m.id}>
+                  Mood: {m.label}
                 </option>
               ))}
             </select>
@@ -1590,7 +2379,7 @@ export const StageLabPanel: React.FC<{
               <input
                 type="range"
                 min={4}
-                max={12}
+                max={60}
                 step={0.5}
                 value={sandbox.durationSec}
                 onChange={(e) =>
@@ -1773,9 +2562,21 @@ export const StageLabPanel: React.FC<{
       <div className="relative flex-1 min-h-[300px] w-full overflow-hidden">
         <div ref={mountRef} className="w-full h-full" />
 
-        {/* Sandbox Active Shot Cut Tag */}
+        {/* Tiny Battle Sim HUD: Blue vs Red alive + current phase + active shot cut */}
         {mode === 'sandbox' && (
-          <div className="pointer-events-none absolute top-2.5 left-2.5 flex items-center gap-2">
+          <div className="pointer-events-none absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
+            <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-sky-500/60 text-[10px] font-bold font-mono text-sky-300">
+              BLUE {hudStats.blueAlive}/{hudStats.blueTotal}
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-slate-950/90 border border-slate-700 text-[10px] font-bold text-slate-400">
+              VS
+            </span>
+            <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-rose-500/60 text-[10px] font-bold font-mono text-rose-300">
+              RED {hudStats.redAlive}/{hudStats.redTotal}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-amber-500/50 text-[10px] font-bold uppercase tracking-wider text-amber-200">
+              {hudStats.phase.replace(/_/g, ' ')}
+            </span>
             <span className="px-2 py-0.5 rounded bg-slate-950/85 border border-cyan-500/50 text-[10px] font-bold uppercase tracking-wider text-cyan-200">
               CAM · {activeShotLabel}
             </span>
@@ -1785,6 +2586,44 @@ export const StageLabPanel: React.FC<{
               </span>
             )}
           </div>
+        )}
+
+        {/* SceneScriptV2 Live HUD + Caption Overlay */}
+        {mode === 'script' && scriptTimeline && (
+          <>
+            <div className="pointer-events-none absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
+              <span className="px-2 py-0.5 rounded bg-fuchsia-950/90 border border-fuchsia-400/60 text-[10px] font-bold font-mono text-fuchsia-200">
+                SCENE {scriptHud.sceneIdx + 1}/{scriptHud.totalScenes || scriptTimeline.scenes.length}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-slate-700 text-[10px] font-mono text-slate-200">
+                {scriptHud.sceneId}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-slate-950/85 border border-cyan-500/50 text-[10px] font-bold uppercase tracking-wider text-cyan-200">
+                {scriptHud.camMode} · FOV {Math.round(scriptHud.fov)}
+              </span>
+            </div>
+            {scriptHud.voText && (
+              <div
+                className={`pointer-events-none absolute inset-x-4 flex justify-center ${
+                  scriptHud.captionPos === 'top'
+                    ? 'top-12'
+                    : scriptHud.captionPos === 'center'
+                      ? 'top-1/2 -translate-y-1/2'
+                      : 'bottom-6'
+                }`}
+              >
+                <span className="max-w-md rounded bg-black/75 border border-white/15 px-3 py-1 text-center text-xs font-semibold text-white">
+                  {scriptHud.voText}
+                </span>
+              </div>
+            )}
+            {scriptHud.flashAlpha > 0.01 && (
+              <div
+                className="pointer-events-none absolute inset-0 bg-amber-100"
+                style={{ opacity: Math.min(0.6, scriptHud.flashAlpha) }}
+              />
+            )}
+          </>
         )}
 
         {/* Deterministic Impact Flash Overlay */}
@@ -1822,8 +2661,8 @@ export const StageLabPanel: React.FC<{
         )}
       </div>
 
-      {/* Bottom Camera Cut Director + Timeline (Sandbox) OR Blast Demo Scrub */}
-      {(mode === 'sandbox' || blastDemo) && (
+      {/* Bottom Camera Cut Director + Timeline (Sandbox / SceneScript) OR Blast Demo Scrub */}
+      {(mode === 'sandbox' || mode === 'script' || blastDemo) && (
         <div className="flex flex-col gap-1.5 px-3 py-2 border-t border-slate-800 bg-slate-950 text-xs">
           {mode === 'sandbox' && (
             <div className="flex flex-wrap items-center gap-1">
@@ -1868,6 +2707,28 @@ export const StageLabPanel: React.FC<{
                         title={`${s.label} (${s.startSec}s–${s.endSec}s)`}
                         style={{ width: `${widthPct}%` }}
                         className={`h-full border-r border-slate-950/80 ${beatColors[s.id] ?? 'bg-slate-700'}`}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+              {mode === 'script' && scriptTimeline && (
+                <div className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-2.5 rounded overflow-hidden flex opacity-85">
+                  {scriptTimeline.scenes.map((s, idx) => {
+                    const widthPct =
+                      (s.durationSec / Math.max(0.1, activeDuration)) * 100;
+                    const palette = [
+                      'bg-fuchsia-500/55',
+                      'bg-cyan-500/55',
+                      'bg-amber-500/55',
+                      'bg-emerald-500/55',
+                    ];
+                    return (
+                      <div
+                        key={s.id}
+                        title={`${s.id} (${s.startSec.toFixed(1)}s–${s.endSec.toFixed(1)}s)`}
+                        style={{ width: `${widthPct}%` }}
+                        className={`h-full border-r border-slate-950/80 ${palette[idx % palette.length]}`}
                       />
                     );
                   })}

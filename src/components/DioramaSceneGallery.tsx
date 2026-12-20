@@ -1,9 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { Clapperboard, Plus, Search } from 'lucide-react';
 import {
-  ACTION_REGISTRY,
   type ActionPresetId,
   type ActionRegistryEntry,
+  getActiveCloseUpPresets,
 } from '../sim/dioramaRegistry';
 
 export type SceneGalleryCategory =
@@ -71,7 +71,7 @@ export const DioramaSceneGallery: React.FC<DioramaSceneGalleryProps> = ({
 
   const items = useMemo(
     () =>
-      Object.values(ACTION_REGISTRY).map((entry) => ({
+      getActiveCloseUpPresets().map((entry) => ({
         entry,
         category: classifyActionPreset(entry),
       })),

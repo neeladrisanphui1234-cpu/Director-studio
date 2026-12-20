@@ -59,6 +59,7 @@ import {
 } from '../sim/dioramaAutoFrame';
 import {
   ACTION_REGISTRY,
+  getActiveCloseUpPresets,
   ActionPresetId,
   BACKDROP_REGISTRY,
   CAMO_REGISTRY,
@@ -90,8 +91,10 @@ import {
   clampDioramaDuration,
   clampDioramaFov,
   clampDioramaSpeed,
+  configureShadowKeyLight,
   defaultMoodForTerrain,
   LIGHTING_MOOD_LIST,
+  LIGHTING_MOOD_PRESETS,
   normalizeDioramaCameraMode,
   resolveLightingMood,
   type LightingMoodId,
@@ -378,7 +381,7 @@ function createAnchorsDebugOverlay(
 export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, DioramaPreviewShellProps>(
   (
     {
-      initialTab = 'action',
+      initialTab = 'stage_lab',
       initialPreset,
       initialCamo = 'naval_slate',
       onClose,
@@ -392,8 +395,8 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
     const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const mountRef = useRef<HTMLDivElement | null>(null);
 
-    // Dynamic reads from dioramaRegistry.ts (zero hardcoded lists)
-    const actionPresets = useMemo(() => Object.values(ACTION_REGISTRY), []);
+    // 90/10 architecture: expose only the 5 reusable 3D close-up presets in pickers
+    const actionPresets = useMemo(() => getActiveCloseUpPresets(), []);
     const camos = useMemo(() => Object.values(CAMO_REGISTRY), []);
     const terrains = useMemo(() => Object.values(TERRAIN_REGISTRY), []);
     const backdrops = useMemo(() => Object.values(BACKDROP_REGISTRY), []);
@@ -710,7 +713,8 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.08;
-      renderer.shadowMap.enabled = false;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
       const canvas = renderer.domElement;
       canvas.style.width = '100%';
@@ -731,9 +735,9 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       canvas.addEventListener('webglcontextrestored', handleContextRestored);
 
       const scene = new THREE.Scene();
-      const initAtm = WORLD_TERRAIN_ATMOSPHERE.ocean;
-      scene.background = new THREE.Color(initAtm.fogHex);
-      scene.fog = new THREE.FogExp2(initAtm.fogHex, initAtm.fogDensity);
+      const initMood = LIGHTING_MOOD_PRESETS.night_tracer;
+      scene.background = new THREE.Color(initMood.skyHorizonHex);
+      scene.fog = new THREE.FogExp2(initMood.fogHex, initMood.fogDensity);
 
       const pmrem = new THREE.PMREMGenerator(renderer);
       const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
@@ -750,24 +754,29 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
       controls.minPolarAngle = 0.01;
       controls.maxPolarAngle = Math.PI - 0.01;
 
-      const hemi = new THREE.HemisphereLight(initAtm.hemiSkyHex, initAtm.hemiGroundHex, 1.05);
+      const hemi = new THREE.HemisphereLight(
+        initMood.hemiSkyHex,
+        initMood.hemiGroundHex,
+        initMood.hemiIntensity,
+      );
       scene.add(hemi);
 
-      const key = new THREE.DirectionalLight(initAtm.keyHex, initAtm.keyIntensity);
-      key.position.set(-18, 28, 20);
+      const key = new THREE.DirectionalLight(initMood.keyHex, initMood.keyIntensity);
+      key.position.set(initMood.keyPos[0], initMood.keyPos[1], initMood.keyPos[2]);
+      configureShadowKeyLight(key, 28, isSoftwareGl ? 512 : 1024);
       scene.add(key);
 
-      const rim = new THREE.DirectionalLight(0xa8dbf5, 1.28);
-      rim.position.set(18, 11, -28);
+      const rim = new THREE.DirectionalLight(initMood.rimHex, initMood.rimIntensity);
+      rim.position.set(initMood.rimPos[0], initMood.rimPos[1], initMood.rimPos[2]);
       scene.add(rim);
 
       // Shared SkyDome (hidden on Air asset preview where 2D sky canvas draws behind transparent WebGL)
       const skyGeo = new THREE.SphereGeometry(260, 32, 20);
       const skyUniforms = {
-        uTopColor: { value: new THREE.Color(initAtm.skyTopHex) },
-        uMidColor: { value: new THREE.Color(initAtm.skyMidHex) },
-        uHorizonColor: { value: new THREE.Color(initAtm.skyHorizonHex) },
-        uGlowColor: { value: new THREE.Color(initAtm.horizonGlowHex ?? 0xd19b63) },
+        uTopColor: { value: new THREE.Color(initMood.skyTopHex) },
+        uMidColor: { value: new THREE.Color(initMood.skyMidHex) },
+        uHorizonColor: { value: new THREE.Color(initMood.skyHorizonHex) },
+        uGlowColor: { value: new THREE.Color(initMood.horizonGlowHex ?? initMood.skyHorizonHex) },
       };
       const skyMat = new THREE.ShaderMaterial({
         uniforms: skyUniforms,
@@ -868,20 +877,23 @@ export const DioramaPreviewShell = forwardRef<DioramaPreviewShellHandle, Diorama
           scene.fog = null;
           renderer.setClearColor(0x000000, 0);
         } else {
-          renderer.setClearColor(mood.fogHex, 1);
-          scene.background = new THREE.Color(mood.fogHex);
+          const fogHex = mood.skyHorizonHex;
+          renderer.setClearColor(fogHex, 1);
+          scene.background = new THREE.Color(fogHex);
           scene.fog = new THREE.FogExp2(
-            mood.fogHex,
+            fogHex,
             Math.min(mood.fogDensity, 0.62 / Math.max(30, focusDist)),
           );
         }
         hemi.color.setHex(mood.hemiSkyHex);
         hemi.groundColor.setHex(mood.hemiGroundHex);
-        hemi.intensity = mood.hemiIntensity;
+        hemi.intensity = Math.max(1.1, mood.hemiIntensity);
         key.color.setHex(mood.keyHex);
         key.intensity = mood.keyIntensity;
+        key.position.set(mood.keyPos[0], mood.keyPos[1], mood.keyPos[2]);
         rim.color.setHex(mood.rimHex);
-        rim.intensity = mood.rimIntensity;
+        rim.intensity = Math.max(0.9, mood.rimIntensity);
+        rim.position.set(mood.rimPos[0], mood.rimPos[1], mood.rimPos[2]);
       };
 
       const disposeCurrentTabResources = () => {

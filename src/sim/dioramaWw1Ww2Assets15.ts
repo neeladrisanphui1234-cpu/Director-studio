@@ -182,6 +182,7 @@ function buildWw1MarkVTank(g: THREE.Group, m: MatSet): (t: number) => void {
     bGeo.rotateZ(-Math.PI / 2);
     const barrel = addCelMesh(body, bGeo, m.dark, m.ink, { x: 1.1, y: 0.84, z: s * 1.32 });
     const muzzle = new THREE.Object3D();
+    if (s < 0) muzzle.name = 'muzzle_anchor';
     muzzle.position.set(0.65, 0, 0);
     barrel.add(muzzle);
     fxRigs.push(createBarrelFxRig(muzzle, 0.62, 0xffbe55));
@@ -206,7 +207,7 @@ function buildWw1MarkVTank(g: THREE.Group, m: MatSet): (t: number) => void {
   g.add(tracks.group);
   g.userData.weaponAnchors = {
     combatClass: 'tank',
-    muzzleAnchor: barrels[0]?.children[0] ?? barrels[0],
+    muzzleAnchor: barrels[0]?.getObjectByName('muzzle_anchor') ?? barrels[0],
   };
 
   return (t: number) => {
@@ -247,6 +248,7 @@ function buildWw1Howitzer18pdr(g: THREE.Group, m: MatSet): (t: number) => void {
   barrel.name = 'barrel';
   addCelMesh(gunPivot, createBeveledBoxGeo(0.85, 0.18, 0.22, 0.03), m.accent, m.ink, { x: 0.24, y: -0.14 });
   const muzzle = new THREE.Object3D();
+  muzzle.name = 'muzzle_anchor';
   muzzle.position.set(1.06, 0, 0);
   barrel.add(muzzle);
   const fx = createBarrelFxRig(muzzle, 0.78, 0xffc857);
@@ -437,6 +439,7 @@ function buildFlak88Emplacement(g: THREE.Group, m: MatSet): (t: number) => void 
   turret.name = 'turret';
   addCelMesh(gun, createBeveledBoxGeo(0.78, 0.36, 0.44, 0.04), m.accent, m.ink, { x: -0.28 });
   const muzzle = new THREE.Object3D();
+  muzzle.name = 'muzzle_anchor';
   muzzle.position.set(1.65, 0, 0);
   barrel.add(muzzle);
   const fx = createBarrelFxRig(muzzle, 0.92, 0xffc857);
@@ -515,6 +518,7 @@ function buildShermanSilhouette(g: THREE.Group, m: MatSet): (t: number) => void 
   const barrel = addCelMesh(gunPivot, bGeo, m.dark, m.ink, { x: 1.02 });
   barrel.name = 'barrel';
   const muzzle = new THREE.Object3D();
+  muzzle.name = 'muzzle_anchor';
   muzzle.position.set(1.12, 0, 0);
   barrel.add(muzzle);
   const fx = createBarrelFxRig(muzzle, 0.8, 0xffc857);
@@ -567,6 +571,7 @@ function buildHalftrackScout(g: THREE.Group, m: MatSet): (t: number) => void {
   const mgBarrel = addCelMesh(mg, new THREE.CylinderGeometry(0.032, 0.038, 0.9, 6), m.dark, m.ink, { x: 0.36, y: 0.14, rz: Math.PI / 2 });
   mgBarrel.name = 'barrel';
   const mgMuzzle = new THREE.Object3D();
+  mgMuzzle.name = 'muzzle_anchor';
   mgMuzzle.position.set(0.84, 0.14, 0);
   mg.add(mgMuzzle);
   hull.name = 'hull';

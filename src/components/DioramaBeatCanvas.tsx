@@ -28,6 +28,8 @@ import {
 import type { CamoPresetId } from '../sim/dioramaSeaAssets';
 import {
   clampDioramaSpeed,
+  configureShadowKeyLight,
+  LIGHTING_MOOD_PRESETS,
   normalizeDioramaCameraMode,
   resolveLightingMood,
 } from '../sim/dioramaLightingPresets';
@@ -269,7 +271,8 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.08;
-      renderer.shadowMap.enabled = false;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
       const canvas = renderer.domElement;
       canvas.style.width = '100%';
@@ -280,8 +283,9 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
 
       const scene = new THREE.Scene();
       const initAtm = WORLD_TERRAIN_ATMOSPHERE.ocean;
-      scene.background = new THREE.Color(initAtm.fogHex);
-      scene.fog = new THREE.FogExp2(initAtm.fogHex, initAtm.fogDensity);
+      const initMood = LIGHTING_MOOD_PRESETS.night_tracer;
+      scene.background = new THREE.Color(initMood.skyHorizonHex);
+      scene.fog = new THREE.FogExp2(initMood.fogHex, initMood.fogDensity);
 
       let pmrem: THREE.PMREMGenerator | null = null;
       let envRT: THREE.WebGLRenderTarget | null = null;
@@ -304,23 +308,28 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
 
       const camera = new THREE.PerspectiveCamera(42, 9 / 16, 0.2, 500);
 
-      const hemi = new THREE.HemisphereLight(initAtm.hemiSkyHex, initAtm.hemiGroundHex, 1.05);
+      const hemi = new THREE.HemisphereLight(
+        initMood.hemiSkyHex,
+        initMood.hemiGroundHex,
+        initMood.hemiIntensity,
+      );
       scene.add(hemi);
 
-      const key = new THREE.DirectionalLight(initAtm.keyHex, initAtm.keyIntensity);
-      key.position.set(-18, 28, 20);
+      const key = new THREE.DirectionalLight(initMood.keyHex, initMood.keyIntensity);
+      key.position.set(initMood.keyPos[0], initMood.keyPos[1], initMood.keyPos[2]);
+      configureShadowKeyLight(key, 28, isSoftwareGl ? 512 : 1024);
       scene.add(key);
 
-      const rim = new THREE.DirectionalLight(0xa8dbf5, 1.28);
-      rim.position.set(18, 11, -28);
+      const rim = new THREE.DirectionalLight(initMood.rimHex, initMood.rimIntensity);
+      rim.position.set(initMood.rimPos[0], initMood.rimPos[1], initMood.rimPos[2]);
       scene.add(rim);
 
       const skyGeo = new THREE.SphereGeometry(260, 32, 20);
       const skyUniforms = {
-        uTopColor: { value: new THREE.Color(initAtm.skyTopHex) },
-        uMidColor: { value: new THREE.Color(initAtm.skyMidHex) },
-        uHorizonColor: { value: new THREE.Color(initAtm.skyHorizonHex) },
-        uGlowColor: { value: new THREE.Color(initAtm.horizonGlowHex ?? 0xd19b63) },
+        uTopColor: { value: new THREE.Color(initMood.skyTopHex) },
+        uMidColor: { value: new THREE.Color(initMood.skyMidHex) },
+        uHorizonColor: { value: new THREE.Color(initMood.skyHorizonHex) },
+        uGlowColor: { value: new THREE.Color(initMood.horizonGlowHex ?? initMood.skyHorizonHex) },
       };
       const skyMat = new THREE.ShaderMaterial({
         uniforms: skyUniforms,
@@ -373,7 +382,8 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
         const skyMid = styleLayer ? styleLayer.fogHex : mood.skyMidHex;
         const skyHorizon = styleLayer ? styleLayer.skyHorizonHex : mood.skyHorizonHex;
         const skyGlow = styleLayer ? styleLayer.accentHex : (mood.horizonGlowHex ?? mood.skyHorizonHex);
-        const fogHex = styleLayer ? styleLayer.fogHex : mood.fogHex;
+        // Keep distance Fog strictly matched to the sky dome horizon color
+        const fogHex = skyHorizon;
         const fogDensity = styleLayer ? styleLayer.fogDensity : mood.fogDensity;
 
         skyUniforms.uTopColor.value.setHex(skyTop);
@@ -389,11 +399,13 @@ export const DioramaBeatCanvas = forwardRef<DioramaBeatCanvasHandle, DioramaBeat
         );
         hemi.color.setHex(mood.hemiSkyHex);
         hemi.groundColor.setHex(mood.hemiGroundHex);
-        hemi.intensity = mood.hemiIntensity;
+        hemi.intensity = Math.max(1.1, mood.hemiIntensity);
         key.color.setHex(mood.keyHex);
         key.intensity = mood.keyIntensity;
+        key.position.set(mood.keyPos[0], mood.keyPos[1], mood.keyPos[2]);
         rim.color.setHex(styleLayer ? styleLayer.accentAltHex : mood.rimHex);
-        rim.intensity = mood.rimIntensity;
+        rim.intensity = Math.max(0.9, mood.rimIntensity);
+        rim.position.set(mood.rimPos[0], mood.rimPos[1], mood.rimPos[2]);
       };
 
       const syncViewportSize = (): { w: number; h: number; aspect: number } => {

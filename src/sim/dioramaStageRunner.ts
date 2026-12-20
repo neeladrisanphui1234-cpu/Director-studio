@@ -2,17 +2,25 @@ import * as THREE from 'three';
 import {
   type AABBCollider,
   type Vec3,
+  sampleGroundHeight,
 } from './dioramaCollisionAndPhysics';
 import {
   type BreakableDebrisRig,
   type BulletPuffRig,
+  DEFAULT_LINGERING_SMOKE_SEC,
+  IMPACT_HIT_STOP_SEC,
   type ImpactSurfaceKind,
+  type LingeringImpactFxRig,
   type SurfaceCraterDecal,
   createBreakableStructure,
   createGroundCrater,
+  createLingeringImpactFx,
   createSurfaceHitPuff,
+  evalImpactFeedback,
+  getSoftSmokeSpriteTexture,
   resolveSurfaceForTerrain,
   updateBreakableStructure,
+  updateLingeringImpactFx,
   updateSurfaceHitPuff,
 } from './dioramaDestructionAndFX';
 import {
@@ -58,6 +66,7 @@ import {
 import {
   type DirectionalBreachRig,
   createDirectionalBreachRig,
+  getWorldWeaponAnchor,
 } from './dioramaWeaponHardpoints';
 
 /**
@@ -83,11 +92,17 @@ export interface StageRunnerImpactEvent {
   destructibleIndex?: number;
   /** Optional swept ballistic launch origin (exact weapon hardpoint world-space pos) */
   launchOrigin?: Vec3;
+  /** Optional live shooter root — samples exact `'muzzle_anchor'` world position & direction */
+  shooterRoot?: THREE.Object3D;
+  shooterCatalogId?: string;
+  launchTubeIndex?: number;
+  /** Optional projectile speed (m/s) enforcing causal flightTime = distance / projectileSpeed */
+  projectileSpeed?: number;
   /** Optional rear exhaust backblast plume anchor behind SAM/TEL canister tubes */
   backblastOrigin?: Vec3;
   /** Optional elevated launch arc boost (SAM/TEL upward launch from rear tubes) */
   launchUpwardArc?: boolean;
-  /** Launch timestamp in seconds (defaults to impactSec - 0.65) */
+  /** Launch timestamp in seconds (defaults to impactSec - flightDur) */
   launchSec?: number;
 }
 
@@ -199,9 +214,9 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
   }
   group.add(blastBloom.group);
 
-  // Pre-build deterministic craters + terrain-matched surface hit bursts (pure f(t), polygonOffset decals)
+  // Pre-build deterministic craters + terrain-matched soft billboard puffs + lingering impact FX (3-5s fade)
   const defaultSurface = resolveSurfaceForTerrain(spec.terrain);
-  const craters: Array<ManagedCrater & { puff: BulletPuffRig }> = impacts.map((imp, idx) => {
+  const craters: Array<ManagedCrater & { puff: BulletPuffRig; lingeringFx: LingeringImpactFxRig }> = impacts.map((imp, idx) => {
     const surface = imp.surface ?? defaultSurface;
     const gPos = clampToGroundY(imp.pos, spec.terrain, 0.02);
     const decal = createGroundCrater(surface, imp.craterRadius);
@@ -213,7 +228,16 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
     puff.group.position.set(gPos.x, gPos.y, gPos.z);
     puff.group.visible = false;
     group.add(puff.group);
-    return { decal, puff, impactSec: imp.impactSec };
+
+    const lingeringFx = createLingeringImpactFx({
+      scale: Math.max(0.85, Math.min(1.6, imp.craterRadius * 0.65)),
+      seed: spec.seed + idx * 37,
+      durationSec: DEFAULT_LINGERING_SMOKE_SEC,
+    });
+    lingeringFx.group.position.set(gPos.x, gPos.y, gPos.z);
+    group.add(lingeringFx.group);
+
+    return { decal, puff, lingeringFx, impactSec: imp.impactSec };
   });
 
   const transportDrops = config.transportDrops ?? [];
@@ -226,21 +250,54 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
     meshGroup: THREE.Group;
     launchFxAnchor: THREE.Object3D;
     launchFx: ReturnType<typeof createBarrelFxRig>;
-    smokeTrail: THREE.Mesh[];
-    smokeMat: THREE.MeshBasicMaterial;
+    smokeTrail: THREE.Sprite[];
+    smokeMats: THREE.SpriteMaterial[];
   }
 
   let tracer: SweptTracer | null = null;
-  if (primaryImpact?.launchOrigin) {
-    const origin = primaryImpact.launchOrigin;
-    const launchSec = primaryImpact.launchSec ?? Math.max(0, primaryImpact.impactSec - 0.65);
+  let resolvedLaunchOrigin: Vec3 | undefined = primaryImpact?.launchOrigin;
+  let resolvedLaunchDir: Vec3 | undefined;
+  let resolvedBackblastOrigin: Vec3 | undefined = primaryImpact?.backblastOrigin;
+  if (primaryImpact?.shooterRoot) {
+    const anchor = getWorldWeaponAnchor(
+      primaryImpact.shooterRoot,
+      primaryImpact.shooterCatalogId ?? '',
+      primaryImpact.launchTubeIndex !== undefined ? 'tube' : 'muzzle',
+      primaryImpact.launchTubeIndex ?? 0,
+    );
+    resolvedLaunchOrigin = anchor.pos;
+    resolvedLaunchDir = anchor.dir;
+    if (!resolvedBackblastOrigin && primaryImpact.launchUpwardArc) {
+      resolvedBackblastOrigin = getWorldWeaponAnchor(
+        primaryImpact.shooterRoot,
+        primaryImpact.shooterCatalogId ?? '',
+        'backblast',
+        primaryImpact.launchTubeIndex ?? 0,
+      ).pos;
+    }
+  }
+
+  let causalPrimaryImpactSec = primaryImpact?.impactSec ?? 0;
+  let causalPrimaryPos: Vec3 = primaryImpact ? { ...primaryImpact.pos } : { x: 0, y: 0, z: 0 };
+
+  if (primaryImpact && resolvedLaunchOrigin) {
+    const origin = resolvedLaunchOrigin;
     const target = primaryImpact.pos;
-    const flightDur = Math.max(0.18, primaryImpact.impactSec - launchSec);
+    const dist3D = Math.hypot(target.x - origin.x, target.y - origin.y, target.z - origin.z);
+    const speedFlightDur =
+      primaryImpact.projectileSpeed && primaryImpact.projectileSpeed > 0
+        ? Math.max(0.08, dist3D / primaryImpact.projectileSpeed)
+        : null;
+    const launchSec =
+      primaryImpact.launchSec ??
+      Math.max(0, primaryImpact.impactSec - (speedFlightDur ?? 0.65));
+    const flightDur =
+      speedFlightDur ?? Math.max(0.18, primaryImpact.impactSec - launchSec);
     const gravity = primaryImpact.launchUpwardArc ? 11.8 : 4.2;
     const fixedDt = 1 / 60;
     const steps = Math.max(12, Math.ceil(flightDur / fixedDt));
 
-    // Exact initial velocity to arc smoothly from launchOrigin to target in flightDur
+    // Exact initial velocity to arc smoothly from muzzle_anchor to target in flightDur
     const vx = (target.x - origin.x) / flightDur;
     const vy = (target.y - origin.y + 0.5 * gravity * flightDur * flightDur) / flightDur;
     const vz = (target.z - origin.z) / flightDur;
@@ -265,9 +322,18 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
       if (stepRes.hit.hit) {
         endSec = launchSec + i * fixedDt;
         // Snap blast anchor cleanly to exact swept impact point
-        blastBloom.group.position.set(curPos.x, Math.max(0, curPos.y), curPos.z);
+        causalPrimaryPos = { x: curPos.x, y: Math.max(sampleGroundHeight(spec.terrain, curPos.x, curPos.z), curPos.y), z: curPos.z };
+        blastBloom.group.position.set(causalPrimaryPos.x, causalPrimaryPos.y, causalPrimaryPos.z);
         break;
       }
+    }
+    causalPrimaryImpactSec = endSec;
+    if (craters[0]) {
+      const gHit = clampToGroundY(causalPrimaryPos, spec.terrain, 0.02);
+      craters[0].impactSec = causalPrimaryImpactSec;
+      craters[0].decal.group.position.set(gHit.x, gHit.y, gHit.z);
+      craters[0].puff.group.position.set(gHit.x, gHit.y, gHit.z);
+      craters[0].lingeringFx.group.position.set(gHit.x, gHit.y, gHit.z);
     }
 
     // Build cel-ink missile/tracer body + glowing exhaust core
@@ -299,27 +365,32 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
     meshGroup.add(tailMesh);
     group.add(meshGroup);
 
-    // Lightweight cel-ink smoke trail beads along the swept path
-    const smokeMat = new THREE.MeshBasicMaterial({
-      color: 0xd8e2ec,
-      transparent: true,
-      opacity: 0.52,
-      depthWrite: false,
-    });
-    const puffGeo = new THREE.DodecahedronGeometry(0.14, 0);
-    const smokeTrail: THREE.Mesh[] = [];
-    for (let i = 0; i < 6; i++) {
-      const puff = new THREE.Mesh(puffGeo, smokeMat);
+    // Soft radial-gradient billboard smoke trail sprites along the swept path
+    const trailTex = getSoftSmokeSpriteTexture('smoke');
+    const smokeTrail: THREE.Sprite[] = [];
+    const smokeMats: THREE.SpriteMaterial[] = [];
+    for (let i = 0; i < 10; i++) {
+      const sMat = new THREE.SpriteMaterial({
+        map: trailTex ?? undefined,
+        color: 0xdce6f0,
+        transparent: true,
+        opacity: 0.62,
+        depthWrite: false,
+      });
+      const puff = new THREE.Sprite(sMat);
       puff.userData.excludeFromBounds = true;
       puff.visible = false;
       group.add(puff);
       smokeTrail.push(puff);
+      smokeMats.push(sMat);
     }
 
-    // Muzzle flash rig at launchOrigin oriented toward initial velocity
+    // Muzzle flash rig at exact muzzle_anchor origin oriented along barrel dir / initial velocity
     const launchFxAnchor = new THREE.Object3D();
     launchFxAnchor.position.set(origin.x, origin.y, origin.z);
-    const dir = new THREE.Vector3(vx, vy, vz).normalize();
+    const dir = resolvedLaunchDir
+      ? new THREE.Vector3(resolvedLaunchDir.x, resolvedLaunchDir.y, resolvedLaunchDir.z).normalize()
+      : new THREE.Vector3(vx, vy, vz).normalize();
     launchFxAnchor.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), dir);
     group.add(launchFxAnchor);
     const launchFx = createBarrelFxRig(launchFxAnchor, 1.15, 0xffb347);
@@ -332,32 +403,34 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
       launchFxAnchor,
       launchFx,
       smokeTrail,
-      smokeMat,
+      smokeMats,
     };
   }
 
-  // Optional rear exhaust backblast plume behind raised SAM/TEL launch tubes
+  // Optional rear exhaust backblast plume behind raised SAM/TEL launch tubes (soft billboards)
   let backblastGroup: THREE.Group | null = null;
-  let backblastPuffs: THREE.Mesh[] = [];
-  if (primaryImpact?.backblastOrigin) {
-    const bb = primaryImpact.backblastOrigin;
-    const origin = primaryImpact.launchOrigin ?? bb;
+  let backblastPuffs: THREE.Sprite[] = [];
+  if (resolvedBackblastOrigin) {
+    const bb = resolvedBackblastOrigin;
+    const origin = resolvedLaunchOrigin ?? bb;
     const outDir = new THREE.Vector3(bb.x - origin.x, bb.y - origin.y, bb.z - origin.z).normalize();
     if (outDir.lengthSq() < 0.01) outDir.set(-1, -0.3, 0).normalize();
     backblastGroup = new THREE.Group();
     backblastGroup.name = 'sam_backblast_plume';
     backblastGroup.userData.excludeFromBounds = true;
     backblastGroup.position.set(bb.x, Math.max(0.15, bb.y), bb.z);
-    const plumeMat = new THREE.MeshBasicMaterial({
-      color: 0xffb347,
-      transparent: true,
-      opacity: 0.85,
-      depthWrite: false,
-    });
-    const dustGeo = new THREE.DodecahedronGeometry(0.28, 0);
+    const fireTex = getSoftSmokeSpriteTexture('fireball');
+    const smokeTex = getSoftSmokeSpriteTexture('smoke');
     backblastPuffs = [];
-    for (let i = 0; i < 6; i++) {
-      const p = new THREE.Mesh(dustGeo, plumeMat);
+    for (let i = 0; i < 8; i++) {
+      const pMat = new THREE.SpriteMaterial({
+        map: (i < 3 ? fireTex : smokeTex) ?? undefined,
+        color: i < 3 ? 0xffb347 : 0xcbd5e1,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+      });
+      const p = new THREE.Sprite(pMat);
       p.userData.dir = outDir.clone();
       backblastGroup.add(p);
       backblastPuffs.push(p);
@@ -436,46 +509,129 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
     };
   }
 
-  function computeCameraAt(localT: number): FramedShot {
-    const t = Math.max(0, Math.min(durationSec, localT));
-    if (primaryImpact && t >= primaryImpact.impactSec && t <= primaryImpact.impactSec + 1.45) {
-      const blastRadius = Math.max(2.8, primaryImpact.craterRadius * 1.45);
-      return computeMajorHitZoomOutShot({
-        impactCenter: primaryImpact.pos,
-        boundingRadius: blastRadius,
-        t,
-        impactSec: primaryImpact.impactSec,
-        fovDeg: config.fovDeg ?? 44,
-        shakeAmp: 0.44,
-        obstacles: obstacleBounds,
-        minGroundY: 0.65,
-      });
+  function clampCamHeight(pos: Vec3): Vec3 {
+    const minY = sampleGroundHeight(spec.terrain, pos.x, pos.z) + 1.2;
+    return { x: pos.x, y: Math.max(minY, pos.y), z: pos.z };
+  }
+
+  function computeRawCameraAt(tIn: number): FramedShot {
+    const t = Math.max(0, Math.min(durationSec, tIn));
+
+    if (primaryImpact && tracer && resolvedLaunchOrigin) {
+      const impactT = causalPrimaryImpactSec;
+      // 1) Impact: snap to tight target shot (FOV 36) 0.15s BEFORE arrival, shake + hold 1.2s
+      if (t >= impactT - 0.15 && t <= impactT + 1.2) {
+        const blastRadius = Math.max(2.6, primaryImpact.craterRadius * 1.25);
+        const sideSign = causalPrimaryPos.x >= resolvedLaunchOrigin.x ? -1 : 1;
+        const rawShot = computeMajorHitZoomOutShot({
+          impactCenter: { x: causalPrimaryPos.x, y: causalPrimaryPos.y + 0.7, z: causalPrimaryPos.z },
+          boundingRadius: blastRadius,
+          t,
+          impactSec: impactT,
+          azimuthRad: sideSign > 0 ? 0.55 : -0.55,
+          elevationRad: 0.34,
+          fovDeg: 36,
+          shakeAmp: t >= impactT ? 0.44 : 0,
+          obstacles: obstacleBounds,
+          minGroundY: 1.2,
+        });
+        return {
+          ...rawShot,
+          pos: clampCamHeight(rawShot.pos),
+          fov: 36,
+        };
+      }
+
+      // 2) Fire -> flight: brief over-the-shoulder / chase tracking projectile.pos (FOV 52-58)
+      if (t >= tracer.launchSec && t < impactT - 0.15) {
+        const munitionPos = sampleTracerPosAt(t) ?? resolvedLaunchOrigin;
+        const aheadPos = sampleTracerPosAt(Math.min(impactT, t + 0.08)) ?? causalPrimaryPos;
+        const dx = aheadPos.x - munitionPos.x;
+        const dz = aheadPos.z - munitionPos.z;
+        const lenXZ = Math.max(0.1, Math.hypot(dx, dz));
+        const fx = dx / lenXZ;
+        const fz = dz / lenXZ;
+        const chasePos = clampCamHeight({
+          x: munitionPos.x - fx * 4.2 + fz * 2.1,
+          y: munitionPos.y + 1.6,
+          z: munitionPos.z - fz * 4.2 - fx * 2.1,
+        });
+        return {
+          pos: chasePos,
+          target: {
+            x: munitionPos.x + fx * 1.8,
+            y: Math.max(sampleGroundHeight(spec.terrain, munitionPos.x, munitionPos.z) + 0.45, munitionPos.y),
+            z: munitionPos.z + fz * 1.8,
+          },
+          fov: 55,
+        };
+      }
+
+      // 3) Pre-fire: low 3/4 shot showing shooter barrel pointing toward target
+      if (t < tracer.launchSec) {
+        const dx = causalPrimaryPos.x - resolvedLaunchOrigin.x;
+        const dz = causalPrimaryPos.z - resolvedLaunchOrigin.z;
+        const len = Math.max(0.1, Math.hypot(dx, dz));
+        const fx = dx / len;
+        const fz = dz / len;
+        const u = Math.max(0, Math.min(1, t / Math.max(0.1, tracer.launchSec)));
+        const camPos = clampCamHeight({
+          x: resolvedLaunchOrigin.x - fx * (5.2 - u * 0.8) - fz * 3.8,
+          y: resolvedLaunchOrigin.y + (config.monumentalLowAngle ? 0.55 : 1.05),
+          z: resolvedLaunchOrigin.z - fz * (5.2 - u * 0.8) + fx * 3.8,
+        });
+        return {
+          pos: camPos,
+          target: {
+            x: resolvedLaunchOrigin.x + fx * 2.8,
+            y: resolvedLaunchOrigin.y * 0.72 + causalPrimaryPos.y * 0.28,
+            z: resolvedLaunchOrigin.z + fz * 2.8,
+          },
+          fov: 42,
+        };
+      }
     }
 
-    // Dual-subject 9:16 portrait guard while projectile is in flight (attacker + munition + target)
+    if (primaryImpact && t >= causalPrimaryImpactSec - 0.15 && t <= causalPrimaryImpactSec + 1.2) {
+      const blastRadius = Math.max(2.8, primaryImpact.craterRadius * 1.45);
+      const raw = computeMajorHitZoomOutShot({
+        impactCenter: causalPrimaryPos,
+        boundingRadius: blastRadius,
+        t,
+        impactSec: causalPrimaryImpactSec,
+        fovDeg: 36,
+        shakeAmp: t >= causalPrimaryImpactSec ? 0.44 : 0,
+        obstacles: obstacleBounds,
+        minGroundY: 1.2,
+      });
+      return { ...raw, pos: clampCamHeight(raw.pos), fov: 36 };
+    }
+
+    // Dual-subject 9:16 portrait guard for post-impact aftermath / establishing shots
     if (
       primaryImpact &&
       tracer &&
-      primaryImpact.launchOrigin &&
+      resolvedLaunchOrigin &&
       t >= tracer.launchSec &&
-      t < primaryImpact.impactSec
+      t < causalPrimaryImpactSec
     ) {
-      const munitionPos = sampleTracerPosAt(t) ?? primaryImpact.launchOrigin;
-      return ensureDualSubjectPortraitFraming({
-        attacker: primaryImpact.launchOrigin,
+      const munitionPos = sampleTracerPosAt(t) ?? resolvedLaunchOrigin;
+      const framed = ensureDualSubjectPortraitFraming({
+        attacker: resolvedLaunchOrigin,
         munition: munitionPos,
-        target: primaryImpact.pos,
+        target: causalPrimaryPos,
         aspect: config.aspect ?? 9 / 16,
-        fovDeg: config.fovDeg ?? 42,
+        fovDeg: 54,
         obstacles: obstacleBounds,
-        minGroundY: 0.65,
+        minGroundY: 1.2,
         clearanceFactor: 1.45,
       });
+      return { ...framed, pos: clampCamHeight(framed.pos) };
     }
 
     const subjects: Vec3[] = [];
     if (primaryImpact) {
-      subjects.push(primaryImpact.pos);
+      subjects.push(causalPrimaryPos);
     }
     for (const u of spec.units.slice(0, 2)) {
       subjects.push({ x: u.pos.x, y: u.pos.y, z: u.pos.z });
@@ -483,22 +639,51 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
     if (subjects.length === 0) {
       subjects.push({ x: 0, y: 0, z: 0 });
     }
-    return computeDualSubjectShot({
+    const base = computeDualSubjectShot({
       subjects,
       aspect: config.aspect ?? 9 / 16,
       fovDeg: config.fovDeg ?? 42,
       azimuthRad: 0.35 + Math.sin(t * 0.28) * 0.14,
       monumentalLowAngle: config.monumentalLowAngle ?? false,
       obstacles: obstacleBounds,
-      minGroundY: 0.65,
+      minGroundY: 1.2,
       clearanceFactor: 1.45,
     });
+    return { ...base, pos: clampCamHeight(base.pos) };
+  }
+
+  function computeCameraAt(localT: number): FramedShot {
+    const t = Math.max(0, Math.min(durationSec, localT));
+    const cur = computeRawCameraAt(t);
+    // Deterministic causal lookAt smoothing (keeps cuts crisp across phase boundaries)
+    const impactCut = primaryImpact ? causalPrimaryImpactSec - 0.15 : -99;
+    const launchCut = tracer ? tracer.launchSec : -99;
+    const nearCut = Math.abs(t - impactCut) < 0.08 || Math.abs(t - launchCut) < 0.08;
+    if (nearCut) return cur;
+    const p1 = computeRawCameraAt(Math.max(0, t - 0.06)).target;
+    const p2 = computeRawCameraAt(Math.max(0, t - 0.12)).target;
+    return {
+      ...cur,
+      target: {
+        x: cur.target.x * 0.56 + p1.x * 0.28 + p2.x * 0.16,
+        y: cur.target.y * 0.56 + p1.y * 0.28 + p2.y * 0.16,
+        z: cur.target.z * 0.56 + p1.z * 0.28 + p2.z * 0.16,
+      },
+    };
   }
 
   function step(localT: number): StageRunnerFrameOutput {
     const rawT = Math.max(0, localT);
+    const fb = primaryImpact
+      ? evalImpactFeedback(rawT, causalPrimaryImpactSec, IMPACT_HIT_STOP_SEC, 0.44, 0.42)
+      : {
+          simTimeSec: rawT,
+          hitStopActive: false,
+          shake: { x: 0, y: 0, z: 0 },
+          flashAlpha: 0,
+        };
     const warp = primaryImpact
-      ? evalMajorHitImpactWarp(rawT, primaryImpact.impactSec, 0.14, 0.22, 0.44)
+      ? evalMajorHitImpactWarp(rawT, causalPrimaryImpactSec, IMPACT_HIT_STOP_SEC, 0.22, 0.42)
       : {
           effectiveTime: rawT,
           hitStopActive: false,
@@ -507,7 +692,7 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
           shake: { x: 0, y: 0, z: 0, active: false },
           flashAlpha: 0,
         };
-    const t = warp.effectiveTime;
+    const t = fb.simTimeSec;
 
     // Update swept ballistic tracer + muzzle flash + trail puffs
     if (tracer) {
@@ -544,28 +729,31 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
         tracer.meshGroup.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), tangent);
       }
 
-      // Fade trailing smoke puffs slightly after impact too
-      const trailActive = u >= 0 && t <= tracer.endSec + 0.7;
-      tracer.smokeMat.opacity = trailActive
-        ? Math.max(0, 0.5 * (1 - Math.max(0, t - tracer.endSec) / 0.7))
-        : 0;
+      // Soft radial-gradient billboard trail puffs expand, drift upward, and fade smoothly over 2.6s after impact
+      const trailFadeDur = 2.6;
+      const trailActive = u >= 0 && t <= tracer.endSec + trailFadeDur;
+      const postDt = Math.max(0, t - tracer.endSec);
+      const postFade = Math.max(0, 1 - postDt / trailFadeDur);
       for (let i = 0; i < tracer.smokeTrail.length; i++) {
         const puff = tracer.smokeTrail[i];
-        const pu = Math.min(u, 1) - (i + 1) * 0.11;
+        const sMat = tracer.smokeMats[i];
+        const pu = Math.min(u, 1) - (i + 1) * 0.085;
         if (!trailActive || pu < 0) {
           puff.visible = false;
           continue;
         }
         const si = Math.min(tracer.samples.length - 1, Math.floor(pu * (tracer.samples.length - 1)));
         const sp = tracer.samples[si];
+        const sz = 0.72 + i * 0.26 + postDt * 0.95;
         puff.visible = true;
-        puff.position.set(sp.x, sp.y + i * 0.04, sp.z);
-        puff.scale.setScalar(0.75 + i * 0.35 + Math.max(0, t - tracer.endSec) * 0.9);
+        puff.position.set(sp.x, sp.y + i * 0.09 + postDt * 0.55, sp.z);
+        puff.scale.set(sz, sz, 1);
+        sMat.opacity = Math.max(0, 0.58 * postFade * (1 - i * 0.06));
       }
     }
 
     if (primaryImpact) {
-      updateBlastBloomRig(blastBloom, t, primaryImpact.impactSec, 2.1);
+      updateBlastBloomRig(blastBloom, t, causalPrimaryImpactSec, 2.2);
     }
 
     let activeCraterCount = 0;
@@ -573,7 +761,8 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
       const visible = t >= c.impactSec;
       c.decal.group.visible = visible;
       if (visible) activeCraterCount++;
-      updateSurfaceHitPuff(c.puff, t, c.impactSec, 0.85);
+      updateSurfaceHitPuff(c.puff, t, c.impactSec, 1.85);
+      updateLingeringImpactFx(c.lingeringFx, t, c.impactSec);
     }
 
     // Physical transport-exit infantry deployments (never teleport in)
@@ -591,24 +780,28 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
       drop.object.position.set(exitState.pos.x, exitState.pos.y, exitState.pos.z);
     }
 
-    // Animate rear SAM/TEL exhaust backblast plume on launch
+    // Animate rear SAM/TEL exhaust backblast plume on launch (expands, drifts upward, fades smoothly)
     if (backblastGroup && tracer) {
       const bbDt = t - tracer.launchSec;
-      const bbActive = bbDt >= 0 && bbDt < 0.85;
+      const bbDur = 2.4;
+      const bbActive = bbDt >= 0 && bbDt < bbDur;
       backblastGroup.visible = bbActive;
       if (bbActive) {
-        const u = bbDt / 0.85;
+        const u = bbDt / bbDur;
         for (let i = 0; i < backblastPuffs.length; i++) {
           const p = backblastPuffs[i];
           const dir = p.userData.dir as THREE.Vector3;
-          const dist = (0.4 + i * 0.55) * (0.45 + u * 1.45);
+          const dist = (0.4 + i * 0.48) * (0.4 + Math.pow(u, 0.65) * 1.55);
+          const sz = 1.15 + Math.pow(u, 0.6) * 2.6 + i * 0.22;
           p.position.set(
             dir.x * dist,
-            Math.max(0.1 - backblastGroup.position.y, dir.y * dist + i * 0.08),
-            dir.z * dist + Math.sin(i * 2.1) * 0.18 * u,
+            Math.max(0.15 - backblastGroup.position.y, dir.y * dist + u * 1.65 + i * 0.14),
+            dir.z * dist + Math.sin(i * 2.1) * 0.25 * u,
           );
-          p.scale.setScalar(0.75 + u * 1.85 + i * 0.18);
-          (p.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.88 * (1 - u));
+          p.scale.set(sz, sz, 1);
+          const isFire = i < 3;
+          const fade = isFire ? Math.max(0, 1 - u * 2.6) : Math.max(0, 1 - Math.pow(u, 1.25));
+          (p.material as THREE.SpriteMaterial).opacity = fade * (isFire ? 0.9 : 0.65);
         }
       }
     }
@@ -621,13 +814,30 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
       b.update(t, b.impactSec);
     }
 
+    const camShot = computeCameraAt(rawT);
+    const minGroundY = sampleGroundHeight(spec.terrain, camShot.pos.x, camShot.pos.z) + 1.2;
+    const camOut: FramedShot =
+      Math.abs(fb.shake.x) + Math.abs(fb.shake.y) + Math.abs(fb.shake.z) > 1e-4
+        ? {
+            ...camShot,
+            pos: {
+              x: camShot.pos.x + fb.shake.x,
+              y: Math.max(minGroundY, camShot.pos.y + fb.shake.y),
+              z: camShot.pos.z + fb.shake.z,
+            },
+          }
+        : {
+            ...camShot,
+            pos: { ...camShot.pos, y: Math.max(minGroundY, camShot.pos.y) },
+          };
+
     return {
       localT: rawT,
       simTimeSec: t,
-      camera: computeCameraAt(rawT),
+      camera: camOut,
       activeCraterCount,
-      hitStopActive: warp.hitStopActive,
-      flashAlpha: warp.flashAlpha,
+      hitStopActive: fb.hitStopActive || warp.hitStopActive,
+      flashAlpha: Math.max(fb.flashAlpha, warp.flashAlpha),
     };
   }
 
@@ -651,6 +861,7 @@ export function createStageRunner(config: StageRunnerConfig): StageRunnerHandle 
     for (const c of craters) {
       c.decal.dispose();
       c.puff.dispose();
+      c.lingeringFx.dispose();
     }
     for (const b of breaches) {
       b.rig.dispose();

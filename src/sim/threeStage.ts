@@ -4,6 +4,7 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { resolveCountryHardware } from './countryHardware';
+import { makeCelToonMaterial } from './dioramaMotionRig';
 import { getSceneById, type SceneId } from './sceneCatalog';
 import type {
   CameraPresetMode,
@@ -212,29 +213,6 @@ export function disposeThreeStage(): void {
 // Stepped Borderlands Toon Gradient + Ink Outline Helpers
 // ============================================================================
 
-let sharedToonRamp: THREE.DataTexture | null = null;
-
-function getToonGradientMap(): THREE.DataTexture {
-  if (sharedToonRamp) return sharedToonRamp;
-  // 4-step Borderlands cel ramp stored in RGBA8 for universal WebGL2 compatibility
-  const levels = [46, 118, 198, 255];
-  const data = new Uint8Array(levels.length * 4);
-  for (let i = 0; i < levels.length; i++) {
-    const v = levels[i];
-    data[i * 4 + 0] = v;
-    data[i * 4 + 1] = v;
-    data[i * 4 + 2] = v;
-    data[i * 4 + 3] = 255;
-  }
-  const tex = new THREE.DataTexture(data, levels.length, 1, THREE.RGBAFormat);
-  tex.minFilter = THREE.NearestFilter;
-  tex.magFilter = THREE.NearestFilter;
-  tex.generateMipmaps = false;
-  tex.needsUpdate = true;
-  sharedToonRamp = tex;
-  return tex;
-}
-
 const INK_MAT = new THREE.MeshBasicMaterial({
   color: 0x090d16,
   side: THREE.BackSide,
@@ -244,14 +222,7 @@ function createToonMat(
   color: string | number,
   opts?: { emissive?: string | number; emissiveIntensity?: number; transparent?: boolean; opacity?: number },
 ): THREE.MeshToonMaterial {
-  return new THREE.MeshToonMaterial({
-    color,
-    gradientMap: getToonGradientMap(),
-    emissive: opts?.emissive ?? 0x000000,
-    emissiveIntensity: opts?.emissiveIntensity ?? 0,
-    transparent: opts?.transparent ?? false,
-    opacity: opts?.opacity ?? 1,
-  });
+  return makeCelToonMaterial(color, opts);
 }
 
 function addInkOutlinedMesh(
@@ -1829,9 +1800,7 @@ function getOrCreateWorld(): ThreeStageWorld {
 
   // Volumetric cel-shaded ink-outlined explosion plume (20-22 rising fiery->charcoal lobes)
   const volGeo = new THREE.IcosahedronGeometry(0.82, 1);
-  const volMat = new THREE.MeshToonMaterial({
-    color: 0xffffff,
-    gradientMap: getToonGradientMap(),
+  const volMat = makeCelToonMaterial(0xffffff, {
     emissive: 0x3a1404,
     emissiveIntensity: 0.35,
   });
@@ -1955,13 +1924,13 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   const missileBody = new THREE.Group();
   const mFuselage = new THREE.Mesh(
     new THREE.CylinderGeometry(0.18, 0.2, 2.8, 12),
-    new THREE.MeshToonMaterial({ color: '#cbd5e1', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#cbd5e1'),
   );
   mFuselage.rotation.x = Math.PI / 2;
   missileBody.add(mFuselage);
   const mNose = new THREE.Mesh(
     new THREE.ConeGeometry(0.18, 0.65, 12),
-    new THREE.MeshToonMaterial({ color: '#ef4444', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#ef4444'),
   );
   mNose.rotation.x = Math.PI / 2;
   mNose.position.z = 1.72;
@@ -1969,7 +1938,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   for (let fi = 0; fi < 4; fi++) {
     const fin = new THREE.Mesh(
       new THREE.BoxGeometry(0.04, 0.55, 0.45),
-      new THREE.MeshToonMaterial({ color: '#334155', gradientMap: getToonGradientMap() }),
+      makeCelToonMaterial('#334155'),
     );
     fin.position.z = -1.1;
     fin.rotation.z = (fi * Math.PI) / 2;
@@ -1987,7 +1956,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   const missileTargetBunker = new THREE.Group();
   const bunkerBody = new THREE.Mesh(
     new THREE.BoxGeometry(6.5, 2.4, 5.2),
-    new THREE.MeshToonMaterial({ color: '#475569', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#475569'),
   );
   bunkerBody.position.y = 1.2;
   bunkerBody.castShadow = true;
@@ -1995,7 +1964,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   missileTargetBunker.add(bunkerBody);
   const bunkerDish = new THREE.Mesh(
     new THREE.CylinderGeometry(0.9, 0.25, 0.6, 12),
-    new THREE.MeshToonMaterial({ color: '#94a3b8', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#94a3b8'),
   );
   bunkerDish.position.set(0, 2.8, 0);
   missileTargetBunker.add(bunkerDish);
@@ -2008,8 +1977,10 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
 
   function buildDeltaJet(bodyHex: string, accentHex: string): THREE.Group {
     const g = new THREE.Group();
-    const fMat = new THREE.MeshToonMaterial({ color: '#ffffff', map: getUnitPaintTexture(bodyHex === '#64748b' ? 'jet_a' : 'jet_b'), gradientMap: getToonGradientMap() });
-    const aMat = new THREE.MeshToonMaterial({ color: accentHex, gradientMap: getToonGradientMap() });
+    const fMat = makeCelToonMaterial('#ffffff', {
+      map: getUnitPaintTexture(bodyHex === '#64748b' ? 'jet_a' : 'jet_b'),
+    });
+    const aMat = makeCelToonMaterial(accentHex);
     const fuse = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.36, 4.4, 10), fMat);
     fuse.rotation.x = Math.PI / 2;
     fuse.castShadow = true;
@@ -2049,8 +2020,8 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   const refineryGroup = new THREE.Group();
   refineryGroup.visible = false;
   scene.add(refineryGroup);
-  const tankShellMat = new THREE.MeshToonMaterial({ color: '#64748b', gradientMap: getToonGradientMap() });
-  const pipeMat = new THREE.MeshToonMaterial({ color: '#334155', gradientMap: getToonGradientMap() });
+  const tankShellMat = makeCelToonMaterial('#64748b');
+  const pipeMat = makeCelToonMaterial('#334155');
   const tankPositions: Array<[number, number, number, number]> = [
     [-4.2, 2.4, -2.0, 2.2],
     [1.6, 2.9, -3.5, 2.6],
@@ -2076,7 +2047,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   const trenchGroup = new THREE.Group();
   trenchGroup.visible = false;
   scene.add(trenchGroup);
-  const sandbagMat = new THREE.MeshToonMaterial({ color: '#856d4d', gradientMap: getToonGradientMap() });
+  const sandbagMat = makeCelToonMaterial('#856d4d');
   const trenchWall = new THREE.Mesh(new THREE.BoxGeometry(18, 1.35, 1.6), sandbagMat);
   trenchWall.position.set(0, 0.68, 2.8);
   trenchWall.castShadow = true;
@@ -2101,7 +2072,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   const flagRaiseGroup = new THREE.Group();
   flagRaiseGroup.visible = false;
   scene.add(flagRaiseGroup);
-  const rubbleMat = new THREE.MeshToonMaterial({ color: '#4b5563', gradientMap: getToonGradientMap() });
+  const rubbleMat = makeCelToonMaterial('#4b5563');
   const mound = new THREE.Mesh(new THREE.ConeGeometry(4.2, 2.4, 9), rubbleMat);
   mound.position.set(0, 1.1, 0);
   mound.castShadow = true;
@@ -2110,10 +2081,8 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 6.2, 8), pipeMat);
   pole.position.set(0, 4.2, 0);
   flagRaiseGroup.add(pole);
-  const flagClothMat = new THREE.MeshToonMaterial({
-    color: '#ff9933',
+  const flagClothMat = makeCelToonMaterial('#ff9933', {
     side: THREE.DoubleSide,
-    gradientMap: getToonGradientMap(),
   });
   const flagCloth = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 1.45, 6, 3), flagClothMat);
   flagCloth.position.set(1.22, 4.5, 0);
@@ -2126,12 +2095,10 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   scene.add(squadGroup);
   const squadSoldiers: THREE.Group[] = [];
   const squadMuzzles: THREE.Mesh[] = [];
-  const uniMatA = new THREE.MeshToonMaterial({
-    color: '#ffffff',
+  const uniMatA = makeCelToonMaterial('#ffffff', {
     map: getUnitPaintTexture('uniform_a'),
-    gradientMap: getToonGradientMap(),
   });
-  const gearMat = new THREE.MeshToonMaterial({ color: '#1e293b', gradientMap: getToonGradientMap() });
+  const gearMat = makeCelToonMaterial('#1e293b');
   const nvgMat = new THREE.MeshBasicMaterial({ color: '#4ade80' });
 
   for (let si = 0; si < 4; si++) {
@@ -2167,10 +2134,8 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   subGroup.visible = false;
   scene.add(subGroup);
   const subHull = new THREE.Group();
-  const navalMat = new THREE.MeshToonMaterial({
-    color: '#ffffff',
+  const navalMat = makeCelToonMaterial('#ffffff', {
     map: getUnitPaintTexture('naval'),
-    gradientMap: getToonGradientMap(),
   });
   const subBody = new THREE.Mesh(new THREE.CapsuleGeometry(1.1, 9.5, 8, 16), navalMat);
   subBody.rotation.x = Math.PI / 2;
@@ -2200,7 +2165,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   scene.add(satGroup);
   const satEarth = new THREE.Mesh(
     new THREE.SphereGeometry(28, 32, 24),
-    new THREE.MeshToonMaterial({ color: '#1d4ed8', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#1d4ed8'),
   );
   satEarth.position.set(0, -31.5, -8);
   satGroup.add(satEarth);
@@ -2208,9 +2173,9 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   const satCraft = new THREE.Group();
   const satBus = new THREE.Mesh(
     new THREE.BoxGeometry(1.4, 1.4, 2.2),
-    new THREE.MeshToonMaterial({ color: '#f59e0b', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#f59e0b'),
   );
-  const solarMat = new THREE.MeshToonMaterial({ color: '#0f172a', gradientMap: getToonGradientMap() });
+  const solarMat = makeCelToonMaterial('#0f172a');
   const panelL = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.08, 1.5), solarMat);
   panelL.position.x = -3.4;
   const panelR = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.08, 1.5), solarMat);
@@ -2231,7 +2196,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   scene.add(siloGroup);
   const siloCollar = new THREE.Mesh(
     new THREE.CylinderGeometry(3.4, 3.8, 0.9, 16),
-    new THREE.MeshToonMaterial({ color: '#475569', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#475569'),
   );
   siloCollar.position.y = 0.45;
   siloGroup.add(siloCollar);
@@ -2241,7 +2206,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   );
   siloWell.position.y = 0.46;
   siloGroup.add(siloWell);
-  const siloDoorMat = new THREE.MeshToonMaterial({ color: '#334155', gradientMap: getToonGradientMap() });
+  const siloDoorMat = makeCelToonMaterial('#334155');
   const siloDoorL = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.35, 5.2), siloDoorMat);
   siloDoorL.position.set(-1.35, 0.95, 0);
   siloGroup.add(siloDoorL);
@@ -2251,13 +2216,13 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   const siloMissile = new THREE.Group();
   const icbmBody = new THREE.Mesh(
     new THREE.CylinderGeometry(0.55, 0.65, 6.2, 12),
-    new THREE.MeshToonMaterial({ color: '#e2e8f0', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#e2e8f0'),
   );
   icbmBody.position.y = 3.1;
   siloMissile.add(icbmBody);
   const icbmCone = new THREE.Mesh(
     new THREE.ConeGeometry(0.55, 1.5, 12),
-    new THREE.MeshToonMaterial({ color: '#ef4444', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#ef4444'),
   );
   icbmCone.position.y = 6.95;
   siloMissile.add(icbmCone);
@@ -2275,7 +2240,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   scene.add(radarGroup);
   const radarBase = new THREE.Mesh(
     new THREE.CylinderGeometry(1.1, 1.5, 2.0, 8),
-    new THREE.MeshToonMaterial({ color: '#334155', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#334155'),
   );
   radarBase.position.y = 1.0;
   radarGroup.add(radarBase);
@@ -2283,7 +2248,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   radarDish.position.y = 2.4;
   const dishBowl = new THREE.Mesh(
     new THREE.CylinderGeometry(2.1, 0.4, 0.65, 14),
-    new THREE.MeshToonMaterial({ color: '#94a3b8', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#94a3b8'),
   );
   dishBowl.rotation.x = Math.PI * 0.36;
   radarDish.add(dishBowl);
@@ -2297,7 +2262,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   scene.add(laserBeam);
 
   const droneGeo = new THREE.BoxGeometry(0.75, 0.16, 0.75);
-  const droneMat = new THREE.MeshToonMaterial({ color: '#1e293b', gradientMap: getToonGradientMap() });
+  const droneMat = makeCelToonMaterial('#1e293b');
   const droneSwarmInst = new THREE.InstancedMesh(droneGeo, droneMat, 36);
   droneSwarmInst.visible = false;
   droneSwarmInst.frustumCulled = false;
@@ -2308,7 +2273,7 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   scene.add(bunkerGateGroup);
   const bunkerFrame = new THREE.Mesh(
     new THREE.BoxGeometry(11, 6.2, 3.6),
-    new THREE.MeshToonMaterial({ color: '#475569', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#475569'),
   );
   bunkerFrame.position.y = 3.1;
   bunkerGateGroup.add(bunkerFrame);
@@ -2320,13 +2285,13 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   bunkerGateGroup.add(bunkerCavity);
   const bunkerDoorL = new THREE.Mesh(
     new THREE.BoxGeometry(3.45, 4.35, 0.6),
-    new THREE.MeshToonMaterial({ color: '#64748b', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#64748b'),
   );
   bunkerDoorL.position.set(-1.72, 2.2, 1.7);
   bunkerGateGroup.add(bunkerDoorL);
   const bunkerDoorR = new THREE.Mesh(
     new THREE.BoxGeometry(3.45, 4.35, 0.6),
-    new THREE.MeshToonMaterial({ color: '#64748b', gradientMap: getToonGradientMap() }),
+    makeCelToonMaterial('#64748b'),
   );
   bunkerDoorR.position.set(1.72, 2.2, 1.7);
   bunkerGateGroup.add(bunkerDoorR);
@@ -2344,13 +2309,13 @@ function getUnitPaintTexture(kind: 'jet_a' | 'jet_b' | 'uniform_a' | 'uniform_b'
   for (let pi = 0; pi < 3; pi++) {
     const pylon = new THREE.Mesh(
       new THREE.CylinderGeometry(0.35, 0.9, 9.5, 4),
-      new THREE.MeshToonMaterial({ color: '#64748b', gradientMap: getToonGradientMap() }),
+      makeCelToonMaterial('#64748b'),
     );
     pylon.position.set(-8 + pi * 8, 4.75, -6);
     powerGridGroup.add(pylon);
     const arm = new THREE.Mesh(
       new THREE.BoxGeometry(4.4, 0.28, 0.35),
-      new THREE.MeshToonMaterial({ color: '#94a3b8', gradientMap: getToonGradientMap() }),
+      makeCelToonMaterial('#94a3b8'),
     );
     arm.position.set(-8 + pi * 8, 7.6, -6);
     powerGridGroup.add(arm);

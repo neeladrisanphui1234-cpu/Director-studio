@@ -1,14 +1,23 @@
+import * as THREE from 'three';
 import type { ActionCameraMode, RegisteredTerrainId } from './dioramaRegistry';
 import type { WorldAtmospherePreset } from './dioramaWorldAssets';
 
-export type LightingMoodId =
-  | 'midnight_port'
-  | 'dawn_strike'
-  | 'desert_dust'
-  | 'arctic_blue'
-  | 'storm_front'
-  | 'inferno_amber'
-  | 'orbital_void';
+/**
+ * Locked 3-mood lighting architecture for Director-studio 3D scenes:
+ * - daylight_desert: bright sunlit desert haze
+ * - golden_dusk: warm amber low-angle sunset with cool blue rim
+ * - night_tracer: moonlit tactical night with high-contrast cool rim
+ *
+ * Every preset guarantees:
+ * - Gradient sky dome (skyTopHex -> skyMidHex -> skyHorizonHex + horizonGlowHex)
+ * - HemisphereLight intensity >= 1.1
+ * - Strong directional key light with shadows
+ * - Cool rear rim light intensity >= 0.9
+ * - Distance Fog matching the exact horizon color (fogHex === skyHorizonHex)
+ */
+export type LightingMoodId = 'daylight_desert' | 'golden_dusk' | 'night_tracer';
+
+export type ProceduralGroundKind = 'desert' | 'mud' | 'tarmac' | 'neutral';
 
 export interface LightingMoodPreset extends WorldAtmospherePreset {
   id: LightingMoodId;
@@ -17,152 +26,84 @@ export interface LightingMoodPreset extends WorldAtmospherePreset {
   hemiIntensity: number;
   rimHex: number;
   rimIntensity: number;
+  keyPos: readonly [number, number, number];
+  rimPos: readonly [number, number, number];
+  groundTintHex: number;
   exposure: number;
 }
 
 export const LIGHTING_MOOD_ORDER: ReadonlyArray<LightingMoodId> = [
-  'midnight_port',
-  'dawn_strike',
-  'desert_dust',
-  'arctic_blue',
-  'storm_front',
-  'inferno_amber',
-  'orbital_void',
+  'daylight_desert',
+  'golden_dusk',
+  'night_tracer',
 ];
 
 export const LIGHTING_MOOD_PRESETS: Record<LightingMoodId, LightingMoodPreset> = {
-  midnight_port: {
-    id: 'midnight_port',
-    label: 'Midnight Port',
-    swatchHex: '#1f4863',
-    skyTopHex: 0x0b1d36,
-    skyMidHex: 0x1f4863,
-    skyHorizonHex: 0x456b80,
-    horizonGlowHex: 0xd19b63,
-    fogHex: 0x1d3c52,
-    fogDensity: 0.0132,
-    hemiSkyHex: 0x8bc0de,
-    hemiGroundHex: 0x1b3a4d,
-    hemiIntensity: 1.05,
-    keyHex: 0xe6f4ff,
-    keyIntensity: 1.85,
-    rimHex: 0xa8dbf5,
-    rimIntensity: 1.32,
-    exposure: 1.08,
-  },
-  dawn_strike: {
-    id: 'dawn_strike',
-    label: 'Dawn Strike',
-    swatchHex: '#d98a55',
-    skyTopHex: 0x182542,
-    skyMidHex: 0x524563,
-    skyHorizonHex: 0xc2774f,
-    horizonGlowHex: 0xffc67d,
-    fogHex: 0x6f5553,
-    fogDensity: 0.0136,
-    hemiSkyHex: 0xffc99e,
-    hemiGroundHex: 0x2f2536,
-    hemiIntensity: 1.12,
-    keyHex: 0xffdfa8,
-    keyIntensity: 2.05,
-    rimHex: 0x99c8ff,
-    rimIntensity: 1.25,
-    exposure: 1.12,
-  },
-  desert_dust: {
-    id: 'desert_dust',
-    label: 'Desert Dust',
-    swatchHex: '#c89b6e',
-    skyTopHex: 0x2a3142,
-    skyMidHex: 0x615246,
-    skyHorizonHex: 0x9f7f5e,
-    horizonGlowHex: 0xe8c08d,
-    fogHex: 0x7a634b,
-    fogDensity: 0.016,
-    hemiSkyHex: 0xe8c69e,
-    hemiGroundHex: 0x453221,
-    hemiIntensity: 1.15,
-    keyHex: 0xffe4bc,
-    keyIntensity: 2.0,
-    rimHex: 0xd4e2f2,
+  daylight_desert: {
+    id: 'daylight_desert',
+    label: 'Daylight Desert',
+    swatchHex: '#d9c2a0',
+    skyTopHex: 0x2f6fa3,
+    skyMidHex: 0x7cb0d8,
+    skyHorizonHex: 0xd9c2a0,
+    horizonGlowHex: 0xfbe2b2,
+    fogHex: 0xd9c2a0,
+    fogDensity: 0.0115,
+    hemiSkyHex: 0xe6f2ff,
+    hemiGroundHex: 0x7c6244,
+    hemiIntensity: 1.24,
+    keyHex: 0xfff1d4,
+    keyIntensity: 2.25,
+    keyPos: [16, 26, 14],
+    rimHex: 0x9cd4ff,
     rimIntensity: 1.05,
-    exposure: 1.1,
-  },
-  arctic_blue: {
-    id: 'arctic_blue',
-    label: 'Arctic Blue',
-    swatchHex: '#7eb6db',
-    skyTopHex: 0x102742,
-    skyMidHex: 0x2d587c,
-    skyHorizonHex: 0x6e9ab8,
-    horizonGlowHex: 0xd8eefc,
-    fogHex: 0x4c7391,
-    fogDensity: 0.0142,
-    hemiSkyHex: 0xcbe8ff,
-    hemiGroundHex: 0x2b4559,
-    hemiIntensity: 1.22,
-    keyHex: 0xf0f8ff,
-    keyIntensity: 1.92,
-    rimHex: 0x9ee6ff,
-    rimIntensity: 1.38,
-    exposure: 1.12,
-  },
-  storm_front: {
-    id: 'storm_front',
-    label: 'Storm Front',
-    swatchHex: '#3f5260',
-    skyTopHex: 0x0e141c,
-    skyMidHex: 0x23303b,
-    skyHorizonHex: 0x435663,
-    horizonGlowHex: 0x8aa1b0,
-    fogHex: 0x2c3b47,
-    fogDensity: 0.0175,
-    hemiSkyHex: 0x89a0b0,
-    hemiGroundHex: 0x162029,
-    hemiIntensity: 0.96,
-    keyHex: 0xc7dce8,
-    keyIntensity: 1.58,
-    rimHex: 0x7fd4ff,
-    rimIntensity: 1.4,
-    exposure: 1.04,
-  },
-  inferno_amber: {
-    id: 'inferno_amber',
-    label: 'Inferno Amber',
-    swatchHex: '#cf5b2e',
-    skyTopHex: 0x1c1014,
-    skyMidHex: 0x4b1d18,
-    skyHorizonHex: 0x993e24,
-    horizonGlowHex: 0xff9a3d,
-    fogHex: 0x522218,
-    fogDensity: 0.0155,
-    hemiSkyHex: 0xffa66b,
-    hemiGroundHex: 0x2b110d,
-    hemiIntensity: 1.05,
-    keyHex: 0xffcfa1,
-    keyIntensity: 2.1,
-    rimHex: 0xff7a45,
-    rimIntensity: 1.48,
-    exposure: 1.1,
-  },
-  orbital_void: {
-    id: 'orbital_void',
-    label: 'Orbital Void',
-    swatchHex: '#0f2f5c',
-    skyTopHex: 0x02050b,
-    skyMidHex: 0x061124,
-    skyHorizonHex: 0x123866,
-    horizonGlowHex: 0x54b7ff,
-    fogHex: 0x050c18,
-    fogDensity: 0.0045,
-    hemiSkyHex: 0x7bc2ff,
-    hemiGroundHex: 0x0b1a2e,
-    hemiIntensity: 0.92,
-    keyHex: 0xf4f9ff,
-    keyIntensity: 2.2,
-    rimHex: 0x5cc6ff,
-    rimIntensity: 1.55,
+    rimPos: [-16, 10, -22],
+    groundTintHex: 0xb99d73,
     exposure: 1.08,
+  },
+  golden_dusk: {
+    id: 'golden_dusk',
+    label: 'Golden Dusk',
+    swatchHex: '#d48555',
+    skyTopHex: 0x1c2748,
+    skyMidHex: 0x6b4b69,
+    skyHorizonHex: 0xd48555,
+    horizonGlowHex: 0xffc67d,
+    fogHex: 0xd48555,
+    fogDensity: 0.0128,
+    hemiSkyHex: 0xffcfa3,
+    hemiGroundHex: 0x3b2c3a,
+    hemiIntensity: 1.18,
+    keyHex: 0xffd08f,
+    keyIntensity: 2.15,
+    keyPos: [-18, 12, 16],
+    rimHex: 0x8cc6ff,
+    rimIntensity: 1.25,
+    rimPos: [18, 11, -24],
+    groundTintHex: 0x8e725b,
+    exposure: 1.1,
+  },
+  night_tracer: {
+    id: 'night_tracer',
+    label: 'Night Tracer',
+    swatchHex: '#2c4e70',
+    skyTopHex: 0x081326,
+    skyMidHex: 0x152c4a,
+    skyHorizonHex: 0x2c4e70,
+    horizonGlowHex: 0x5ca4d6,
+    fogHex: 0x2c4e70,
+    fogDensity: 0.0145,
+    hemiSkyHex: 0x7fb8eb,
+    hemiGroundHex: 0x1a2838,
+    hemiIntensity: 1.12,
+    keyHex: 0xcbe4ff,
+    keyIntensity: 1.85,
+    keyPos: [-14, 22, 16],
+    rimHex: 0x6ce0ff,
+    rimIntensity: 1.45,
+    rimPos: [16, 12, -26],
+    groundTintHex: 0x3b4958,
+    exposure: 1.12,
   },
 };
 
@@ -175,46 +116,305 @@ export function isLightingMoodId(value?: string | null): value is LightingMoodId
   return Object.prototype.hasOwnProperty.call(LIGHTING_MOOD_PRESETS, value);
 }
 
+/**
+ * Maps canonical IDs and legacy mood names cleanly onto the 3 locked presets.
+ */
 export function normalizeLightingMoodId(value?: string | null): LightingMoodId | undefined {
   if (!value) return undefined;
   const norm = value.trim().toLowerCase().replace(/[\s-]+/g, '_');
-  return isLightingMoodId(norm) ? norm : undefined;
+  if (isLightingMoodId(norm)) return norm;
+  if (
+    norm === 'day' ||
+    norm === 'daylight' ||
+    norm === 'noon' ||
+    norm === 'clear' ||
+    norm === 'desert' ||
+    norm === 'desert_dust' ||
+    norm === 'arctic_blue' ||
+    norm.includes('desert') ||
+    norm.includes('day')
+  ) {
+    return 'daylight_desert';
+  }
+  if (
+    norm === 'dawn' ||
+    norm === 'dawn_strike' ||
+    norm === 'dusk' ||
+    norm === 'sunset' ||
+    norm === 'sunrise' ||
+    norm === 'golden' ||
+    norm === 'inferno_amber' ||
+    norm === 'amber' ||
+    norm === 'ember' ||
+    norm.includes('dusk') ||
+    norm.includes('dawn') ||
+    norm.includes('gold') ||
+    norm.includes('amber') ||
+    norm.includes('sunset')
+  ) {
+    return 'golden_dusk';
+  }
+  if (
+    norm === 'night' ||
+    norm === 'midnight' ||
+    norm === 'midnight_port' ||
+    norm === 'storm' ||
+    norm === 'storm_front' ||
+    norm === 'dark' ||
+    norm === 'orbital_void' ||
+    norm === 'tracer' ||
+    norm.includes('night') ||
+    norm.includes('midnight') ||
+    norm.includes('storm') ||
+    norm.includes('dark') ||
+    norm.includes('orbit')
+  ) {
+    return 'night_tracer';
+  }
+  return undefined;
 }
 
 export function resolveLightingMood(
   moodId: string | undefined,
-  fallbackAtm: WorldAtmospherePreset,
+  fallbackAtm?: WorldAtmospherePreset,
 ): LightingMoodPreset {
   const norm = normalizeLightingMoodId(moodId);
   if (norm) return LIGHTING_MOOD_PRESETS[norm];
-  return {
-    id: 'midnight_port',
-    label: 'Midnight Port',
-    swatchHex: `#${fallbackAtm.skyMidHex.toString(16).padStart(6, '0')}`,
-    ...fallbackAtm,
-    hemiIntensity: 1.05,
-    rimHex: 0xa8dbf5,
-    rimIntensity: 1.28,
-    exposure: 1.08,
-  };
+
+  // Infer closest locked preset from fallback atmosphere brightness when moodId is absent
+  if (fallbackAtm) {
+    const r = (fallbackAtm.skyHorizonHex >> 16) & 0xff;
+    const g = (fallbackAtm.skyHorizonHex >> 8) & 0xff;
+    const b = fallbackAtm.skyHorizonHex & 0xff;
+    const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (luma < 92) return LIGHTING_MOOD_PRESETS.night_tracer;
+    if (r - b > 42 && luma < 185) return LIGHTING_MOOD_PRESETS.golden_dusk;
+    return LIGHTING_MOOD_PRESETS.daylight_desert;
+  }
+
+  return LIGHTING_MOOD_PRESETS.daylight_desert;
 }
 
 export function defaultMoodForTerrain(terrain: RegisteredTerrainId): LightingMoodId {
   switch (terrain) {
     case 'desert_dunes':
-      return 'desert_dust';
     case 'snow_ridges':
-      return 'arctic_blue';
-    case 'orbital_earth':
-      return 'orbital_void';
-    case 'muddy_plains':
-      return 'storm_front';
+      return 'daylight_desert';
     case 'runway_tarmac':
-      return 'dawn_strike';
+    case 'muddy_plains':
+      return 'golden_dusk';
     case 'ocean':
+    case 'orbital_earth':
     default:
-      return 'midnight_port';
+      return 'night_tracer';
   }
+}
+
+export function configureShadowKeyLight(
+  key: THREE.DirectionalLight,
+  extent = 28,
+  mapSize = 1024,
+): void {
+  key.castShadow = true;
+  key.shadow.mapSize.set(mapSize, mapSize);
+  key.shadow.camera.left = -extent;
+  key.shadow.camera.right = extent;
+  key.shadow.camera.top = extent;
+  key.shadow.camera.bottom = -extent;
+  key.shadow.camera.near = 1;
+  key.shadow.camera.far = 110;
+  key.shadow.bias = -0.0005;
+  key.shadow.normalBias = 0.04;
+  key.shadow.camera.updateProjectionMatrix();
+}
+
+// ============================================================================
+// Deterministic Procedural Ground Textures (zero Math.random())
+// ============================================================================
+
+function hash2d(ix: number, iy: number, seed: number): number {
+  let n = Math.imul(ix, 374761393) ^ Math.imul(iy, 668265263) ^ Math.imul(seed, 1442695041);
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+}
+
+function tileableValueNoise(
+  u: number,
+  v: number,
+  freq: number,
+  seed: number,
+): number {
+  const x = u * freq;
+  const y = v * freq;
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  const fx = x - x0;
+  const fy = y - y0;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+  const ix0 = ((x0 % freq) + freq) % freq;
+  const iy0 = ((y0 % freq) + freq) % freq;
+  const ix1 = (ix0 + 1) % freq;
+  const iy1 = (iy0 + 1) % freq;
+  const n00 = hash2d(ix0, iy0, seed);
+  const n10 = hash2d(ix1, iy0, seed);
+  const n01 = hash2d(ix0, iy1, seed);
+  const n11 = hash2d(ix1, iy1, seed);
+  const nx0 = n00 + (n10 - n00) * sx;
+  const nx1 = n01 + (n11 - n01) * sx;
+  return nx0 + (nx1 - nx0) * sy;
+}
+
+function fbmTileable(u: number, v: number, baseFreq: number, seed: number): number {
+  let sum = 0;
+  let amp = 0.52;
+  let norm = 0;
+  let freq = baseFreq;
+  for (let o = 0; o < 4; o++) {
+    sum += tileableValueNoise(u, v, freq, seed + o * 17) * amp;
+    norm += amp;
+    freq *= 2;
+    amp *= 0.48;
+  }
+  return sum / norm;
+}
+
+function clampByte(v: number): number {
+  return Math.max(0, Math.min(255, Math.round(v)));
+}
+
+export function groundTextureKindForTerrain(terrain: string): ProceduralGroundKind {
+  const k = terrain.trim().toLowerCase();
+  if (k.includes('desert') || k.includes('dune') || k.includes('sand') || k.includes('arid')) {
+    return 'desert';
+  }
+  if (k.includes('mud') || k.includes('plain') || k.includes('trench') || k.includes('field')) {
+    return 'mud';
+  }
+  if (
+    k.includes('tarmac') ||
+    k.includes('runway') ||
+    k.includes('asphalt') ||
+    k.includes('urban') ||
+    k.includes('city') ||
+    k.includes('airbase')
+  ) {
+    return 'tarmac';
+  }
+  return 'neutral';
+}
+
+const groundTextureCache = new Map<string, THREE.CanvasTexture>();
+
+/**
+ * Generates a cached, seamless, deterministic procedural ground texture so
+ * desert, mud, and tarmac slabs never render as flat solid-color planes.
+ * Returns null gracefully when running outside a DOM environment (SSR/Node tests).
+ */
+export function createProceduralGroundTexture(
+  kind: ProceduralGroundKind,
+  repeat = 10,
+): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const rpt = Math.max(1, Math.round(repeat * 10) / 10);
+  const cacheKey = `${kind}:${rpt}`;
+  const cached = groundTextureCache.get(cacheKey);
+  if (cached) return cached;
+
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const img = ctx.createImageData(size, size);
+  const data = img.data;
+  const TWO_PI = Math.PI * 2;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const idx = (y * size + x) * 4;
+      let r = 228;
+      let g = 228;
+      let b = 228;
+
+      if (kind === 'desert') {
+        // Subtle wind-swept sand ripples + fine mineral grain (kept bright so tint multiplies cleanly)
+        const nBroad = fbmTileable(u, v, 4, 101);
+        const ripplePhase =
+          u * TWO_PI * 2 +
+          v * TWO_PI * 7 +
+          Math.sin(u * TWO_PI * 2 + nBroad * 2.2) * 1.1;
+        const ripple = Math.sin(ripplePhase) * 0.5 + 0.5;
+        const grain = hash2d(x, y, 307);
+        const lum = 0.8 + (nBroad - 0.5) * 0.14 + (ripple - 0.5) * 0.11 + (grain - 0.5) * 0.09;
+        r = lum * 255 * 1.03;
+        g = lum * 255 * 0.99;
+        b = lum * 255 * 0.91;
+      } else if (kind === 'mud') {
+        // Earthy damp mottling, subtle wheel-rut bands, and fine grit pebbles
+        const nMottle = fbmTileable(u, v, 5, 211);
+        const nDetail = fbmTileable(u, v, 12, 419);
+        const rutDist = Math.min(Math.abs(u - 0.28), Math.abs(u - 0.72));
+        const rut = Math.exp(-rutDist * rutDist * 190) * -0.09;
+        const pebble = hash2d(x, y, 521) > 0.978 ? -0.14 : (hash2d(x, y, 617) - 0.5) * 0.08;
+        const lum = 0.82 + (nMottle - 0.5) * 0.2 + (nDetail - 0.5) * 0.12 + rut + pebble;
+        r = lum * 255 * 1.02;
+        g = lum * 255 * 0.98;
+        b = lum * 255 * 0.93;
+      } else if (kind === 'tarmac') {
+        // Fine asphalt aggregate noise + faint expansion seams + longitudinal scuff bands
+        const nPatch = fbmTileable(u, v, 4, 709);
+        const agg = hash2d(x, y, 823);
+        const aggFine = hash2d(x >> 1, y >> 1, 911);
+        const seamX = x % 64 === 0 || x % 64 === 1 ? -0.13 : 0;
+        const seamY = y % 64 === 0 || y % 64 === 1 ? -0.1 : 0;
+        const scuff =
+          Math.exp(-Math.pow((u - 0.35) * 9, 2)) * -0.045 +
+          Math.exp(-Math.pow((u - 0.65) * 9, 2)) * -0.045;
+        const lum =
+          0.84 +
+          (nPatch - 0.5) * 0.11 +
+          (agg - 0.5) * 0.14 +
+          (aggFine - 0.5) * 0.07 +
+          seamX +
+          seamY +
+          scuff;
+        r = lum * 255 * 0.98;
+        g = lum * 255 * 0.99;
+        b = lum * 255 * 1.01;
+      } else {
+        const nBroad = fbmTileable(u, v, 5, 991);
+        const grit = hash2d(x, y, 1013);
+        const lum = 0.86 + (nBroad - 0.5) * 0.12 + (grit - 0.5) * 0.07;
+        r = lum * 255;
+        g = lum * 255;
+        b = lum * 255;
+      }
+
+      data[idx] = clampByte(r);
+      data[idx + 1] = clampByte(g);
+      data[idx + 2] = clampByte(b);
+      data[idx + 3] = 255;
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(rpt, rpt);
+  tex.anisotropy = 4;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.userData.sharedCachedTexture = true;
+  tex.needsUpdate = true;
+
+  groundTextureCache.set(cacheKey, tex);
+  return tex;
 }
 
 export function normalizeDioramaCameraMode(

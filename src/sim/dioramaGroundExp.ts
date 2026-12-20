@@ -1075,8 +1075,10 @@ export function createBallisticMissileTel(camo: CamoPresetId = 'olive_drab'): Gr
   nozzle.position.set(-0.24, 0.26, 0);
 
   const weaponAnchor = new THREE.Object3D();
+  weaponAnchor.name = 'muzzle_anchor';
   weaponAnchor.position.set(5.6, 0.26, 0);
   barrel.add(weaponAnchor);
+  group.userData.weaponAnchors = { combatClass: 'sam_tel', muzzleAnchor: weaponAnchor };
 
   const ignitionFx = createBarrelFxRig(weaponAnchor, 1.35, 0xffaa33);
 

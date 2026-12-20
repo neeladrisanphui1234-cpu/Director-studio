@@ -182,8 +182,186 @@ export function resolveWeaponHardpoints(catalogId: string): WeaponHardpointSpec 
   }
 }
 
+export const MUZZLE_ANCHOR_NAME = 'muzzle_anchor';
+
+const _BARREL_NAME_RE = /barrel|gun|cannon|tube|canister|pod|launcher|rifle|muzzle|pylon|howitzer|railgun|mortar/i;
+
+function isBoundsIgnored(obj: THREE.Object3D): boolean {
+  return Boolean(
+    obj.userData?.excludeFromBounds ||
+      obj.userData?.isCelInkEdge ||
+      obj.userData?.isFlagDecal ||
+      obj.name === 'barrel_fx_rig' ||
+      obj.name === 'universal_flag_decals',
+  );
+}
+
 /**
- * Sample exact live world-space weapon anchor (`muzzleAnchor` / `launchTubeAnchors[i]`)
+ * Derive a deterministic muzzle tip position in `root` local space from a barrel/tube
+ * mesh's Box3 forward extreme (+X). Falls back to the full model Box3 forward-upper extreme
+ * — NEVER returns `(0, 0, 0)` unit center.
+ */
+function computeBarrelBox3MuzzleLocal(
+  root: THREE.Object3D,
+): { parent: THREE.Object3D; localPos: THREE.Vector3; rootLocalTip: THREE.Vector3 } {
+  root.updateWorldMatrix(true, true);
+  const invRoot = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  const barrelCandidates: THREE.Object3D[] = [];
+  root.traverse((obj) => {
+    if (obj === root || isBoundsIgnored(obj)) return;
+    if (_BARREL_NAME_RE.test(obj.name)) {
+      barrelCandidates.push(obj);
+    }
+  });
+
+  const measureInRootSpace = (target: THREE.Object3D): THREE.Box3 => {
+    const out = new THREE.Box3();
+    const corner = new THREE.Vector3();
+    target.traverse((node) => {
+      if (isBoundsIgnored(node)) return;
+      const mesh = node as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.geometry) return;
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+      const bb = mesh.geometry.boundingBox;
+      if (!bb || bb.isEmpty()) return;
+      const mat = new THREE.Matrix4().multiplyMatrices(invRoot, mesh.matrixWorld);
+      for (let ix = 0; ix < 2; ix++) {
+        for (let iy = 0; iy < 2; iy++) {
+          for (let iz = 0; iz < 2; iz++) {
+            corner
+              .set(
+                ix ? bb.max.x : bb.min.x,
+                iy ? bb.max.y : bb.min.y,
+                iz ? bb.max.z : bb.min.z,
+              )
+              .applyMatrix4(mat);
+            out.expandByPoint(corner);
+          }
+        }
+      }
+    });
+    return out;
+  };
+
+  let chosenParent: THREE.Object3D = root;
+  let bestBox = new THREE.Box3();
+  let bestMaxX = -Infinity;
+
+  for (const cand of barrelCandidates) {
+    const bb = measureInRootSpace(cand);
+    if (bb.isEmpty()) continue;
+    if (bb.max.x > bestMaxX) {
+      bestMaxX = bb.max.x;
+      bestBox = bb;
+      chosenParent = cand;
+    }
+  }
+
+  if (bestBox.isEmpty()) {
+    bestBox = measureInRootSpace(root);
+    chosenParent = root;
+  }
+
+  const rootLocalTip = new THREE.Vector3();
+  if (bestBox.isEmpty()) {
+    rootLocalTip.set(1.2, 1.1, 0);
+  } else {
+    const sz = bestBox.getSize(new THREE.Vector3());
+    rootLocalTip.set(
+      bestBox.max.x + 0.04,
+      chosenParent === root
+        ? bestBox.min.y + sz.y * 0.65
+        : (bestBox.min.y + bestBox.max.y) * 0.5,
+      (bestBox.min.z + bestBox.max.z) * 0.5,
+    );
+  }
+
+  const worldTip = rootLocalTip.clone().applyMatrix4(root.matrixWorld);
+  const invParent = new THREE.Matrix4().copy(chosenParent.matrixWorld).invert();
+  const localPos = worldTip.applyMatrix4(invParent);
+  return { parent: chosenParent, localPos, rootLocalTip };
+}
+
+/**
+ * Guarantee that `root` contains a `THREE.Object3D` named `'muzzle_anchor'` placed at the
+ * exact barrel/canister tip in local barrel space so turret rotation/elevation moves it automatically.
+ */
+export function ensureMuzzleAnchor(
+  root: THREE.Object3D,
+  catalogId = '',
+): THREE.Object3D {
+  const existingNamed = root.getObjectByName(MUZZLE_ANCHOR_NAME);
+  if (existingNamed) return existingNamed;
+
+  const live = root.userData.weaponAnchors as LiveWeaponAnchors | undefined;
+  if (live?.muzzleAnchor) {
+    live.muzzleAnchor.name = MUZZLE_ANCHOR_NAME;
+    return live.muzzleAnchor;
+  }
+  if (live?.launchTubeAnchors?.[0]) {
+    live.launchTubeAnchors[0].name = MUZZLE_ANCHOR_NAME;
+    live.muzzleAnchor = live.launchTubeAnchors[0];
+    return live.launchTubeAnchors[0];
+  }
+
+  const derived = computeBarrelBox3MuzzleLocal(root);
+  const anchor = new THREE.Object3D();
+  anchor.name = MUZZLE_ANCHOR_NAME;
+  anchor.position.copy(derived.localPos);
+  derived.parent.add(anchor);
+
+  const spec = resolveWeaponHardpoints(catalogId);
+  root.userData.weaponAnchors = {
+    combatClass: live?.combatClass ?? spec.combatClass,
+    muzzleAnchor: anchor,
+    launchTubeAnchors: live?.launchTubeAnchors ?? [anchor],
+    backblastAnchors: live?.backblastAnchors ?? [],
+    launchDirLocal: live?.launchDirLocal ?? spec.launchDirLocal,
+  } satisfies LiveWeaponAnchors;
+
+  return anchor;
+}
+
+/**
+ * Measure a unit's exact local-space muzzle offset & barrel direction from its
+ * `'muzzle_anchor'` (or Box3 barrel forward extreme) for deterministic simulation spawning.
+ */
+export function measureLocalMuzzle(
+  root: THREE.Object3D,
+  catalogId = '',
+): { offset: Vec3; dir: Vec3 } {
+  root.updateWorldMatrix(true, true);
+  const anchor = ensureMuzzleAnchor(root, catalogId);
+  const worldPos = new THREE.Vector3();
+  anchor.getWorldPosition(worldPos);
+  const invRoot = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  const localPos = worldPos.applyMatrix4(invRoot);
+
+  const worldDir = new THREE.Vector3();
+  if (anchor.userData?.muzzleAxis === 'z') {
+    anchor.getWorldDirection(worldDir);
+  } else {
+    const q = new THREE.Quaternion();
+    anchor.getWorldQuaternion(q);
+    worldDir.set(1, 0, 0).applyQuaternion(q);
+  }
+  const rootQuat = new THREE.Quaternion();
+  root.getWorldQuaternion(rootQuat);
+  worldDir.applyQuaternion(rootQuat.invert());
+  if (worldDir.lengthSq() < 1e-4) {
+    worldDir.set(1, 0, 0);
+  } else {
+    worldDir.normalize();
+  }
+
+  return {
+    offset: { x: localPos.x, y: localPos.y, z: localPos.z },
+    dir: { x: worldDir.x, y: worldDir.y, z: worldDir.z },
+  };
+}
+
+/**
+ * Sample exact live world-space weapon anchor (`'muzzle_anchor'` / `launchTubeAnchors[i]`)
  * directly from the animated Three.js sub-assembly so raised SAM tubes & traversing turrets
  * fire from their exact physical tip every single frame.
  */
@@ -198,14 +376,12 @@ export function getWorldWeaponAnchor(
   const live = root.userData.weaponAnchors as LiveWeaponAnchors | undefined;
 
   let node: THREE.Object3D | undefined;
-  if (live) {
-    if (kind === 'tube' && live.launchTubeAnchors && live.launchTubeAnchors.length > 0) {
-      node = live.launchTubeAnchors[tubeIndex % live.launchTubeAnchors.length];
-    } else if (kind === 'backblast' && live.backblastAnchors && live.backblastAnchors.length > 0) {
-      node = live.backblastAnchors[tubeIndex % live.backblastAnchors.length];
-    } else if (live.muzzleAnchor) {
-      node = live.muzzleAnchor;
-    }
+  if (kind === 'tube' && live?.launchTubeAnchors && live.launchTubeAnchors.length > 0) {
+    node = live.launchTubeAnchors[tubeIndex % live.launchTubeAnchors.length];
+  } else if (kind === 'backblast' && live?.backblastAnchors && live.backblastAnchors.length > 0) {
+    node = live.backblastAnchors[tubeIndex % live.backblastAnchors.length];
+  } else if (kind === 'muzzle') {
+    node = root.getObjectByName(MUZZLE_ANCHOR_NAME) ?? live?.muzzleAnchor ?? ensureMuzzleAnchor(root, catalogId);
   }
 
   const worldPos = new THREE.Vector3();
@@ -217,20 +393,28 @@ export function getWorldWeaponAnchor(
 
   if (node) {
     node.getWorldPosition(worldPos);
-    const q = new THREE.Quaternion();
-    node.getWorldQuaternion(q);
-    // Anchor local +X points straight along the barrel / canister tube axis
-    const forward = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
-    if (forward.lengthSq() > 1e-4) {
-      worldDir.copy(forward.normalize());
+    if (node.userData?.muzzleAxis === 'z') {
+      node.getWorldDirection(worldDir);
+    } else {
+      const q = new THREE.Quaternion();
+      node.getWorldQuaternion(q);
+      // Anchor local +X points straight along the barrel / canister tube axis
+      const forward = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+      if (forward.lengthSq() > 1e-4) {
+        worldDir.copy(forward.normalize());
+      }
     }
   } else {
+    // Backblast fallback strictly behind root Box3 extreme (never unit center)
+    const derived = computeBarrelBox3MuzzleLocal(root);
     const localPt =
-      kind === 'tube'
-        ? spec.launchTubeLocals[tubeIndex % spec.launchTubeLocals.length] ?? spec.muzzleLocal
-        : kind === 'backblast'
-          ? spec.backblastLocals[tubeIndex % Math.max(1, spec.backblastLocals.length)] ?? { x: -1.4, y: 0.9, z: 0 }
-          : spec.muzzleLocal;
+      kind === 'backblast'
+        ? spec.backblastLocals[tubeIndex % Math.max(1, spec.backblastLocals.length)] ?? {
+            x: -Math.max(1.2, derived.rootLocalTip.x * 0.7),
+            y: Math.max(0.75, derived.rootLocalTip.y * 0.7),
+            z: 0,
+          }
+        : { x: derived.rootLocalTip.x, y: derived.rootLocalTip.y, z: derived.rootLocalTip.z };
     worldPos.set(localPt.x, localPt.y, localPt.z);
     root.localToWorld(worldPos);
     const rootQuat = new THREE.Quaternion();

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { makeCelToonMaterial } from './dioramaMotionRig';
 
 export const OCEAN_STAGE_WIDTH = 1080;
 export const OCEAN_STAGE_HEIGHT = 1920;
@@ -354,17 +355,6 @@ function buildForwardXArrow(
   disposables.geometries.push(shaftGeo, headGeo, originDotGeo);
   disposables.materials.push(arrowMat);
   return group;
-}
-
-/** Create crisp 4-band cel-shading gradient map for MeshToonMaterial */
-function createToonGradientTexture(): THREE.DataTexture {
-  const stops = new Uint8Array([84, 146, 206, 255]);
-  const tex = new THREE.DataTexture(stops, stops.length, 1, THREE.RedFormat);
-  tex.minFilter = THREE.NearestFilter;
-  tex.magFilter = THREE.NearestFilter;
-  tex.generateMipmaps = false;
-  tex.needsUpdate = true;
-  return tex;
 }
 
 /**
@@ -1428,8 +1418,7 @@ function createImpactFireSystem(
 
   // 6 deterministic rising dark charcoal smoke puffs
   const smokeGeo = new THREE.DodecahedronGeometry(0.58, 0);
-  const smokeMat = new THREE.MeshToonMaterial({
-    color: 0x1d2630,
+  const smokeMat = makeCelToonMaterial(0x1d2630, {
     transparent: true,
     opacity: 0.72,
   });
@@ -1511,21 +1500,9 @@ export function createOceanInterceptScene(
   rimLight.position.set(16, 10, -24);
   scene.add(rimLight);
 
-  const toonGrad = createToonGradientTexture();
-  disposables.textures.push(toonGrad);
-
-  const hullMat = new THREE.MeshToonMaterial({
-    color: OCEAN_PALETTE.hullHex,
-    gradientMap: toonGrad,
-  });
-  const hullDarkMat = new THREE.MeshToonMaterial({
-    color: OCEAN_PALETTE.hullDarkHex,
-    gradientMap: toonGrad,
-  });
-  const hullLightMat = new THREE.MeshToonMaterial({
-    color: OCEAN_PALETTE.hullLightHex,
-    gradientMap: toonGrad,
-  });
+  const hullMat = makeCelToonMaterial(OCEAN_PALETTE.hullHex);
+  const hullDarkMat = makeCelToonMaterial(OCEAN_PALETTE.hullDarkHex);
+  const hullLightMat = makeCelToonMaterial(OCEAN_PALETTE.hullLightHex);
   const amberGlowMat = new THREE.MeshBasicMaterial({
     color: OCEAN_PALETTE.amberHex,
   });
@@ -1541,15 +1518,11 @@ export function createOceanInterceptScene(
   });
 
   const containerHexes = [0x3c4f5e, 0x6a4c43, 0x2f525d, 0x4b5c69, 0x5c4a3d];
-  const containerMats = containerHexes.map(
-    (hex) => new THREE.MeshToonMaterial({ color: hex, gradientMap: toonGrad }),
-  );
+  const containerMats = containerHexes.map((hex) => makeCelToonMaterial(hex));
 
   const helipadTex = createHelipadTexture();
-  const helipadMat = new THREE.MeshToonMaterial({
-    color: 0xffffff,
+  const helipadMat = makeCelToonMaterial(0xffffff, {
     ...(helipadTex ? { map: helipadTex } : {}),
-    gradientMap: toonGrad,
   });
   if (helipadTex) disposables.textures.push(helipadTex);
 

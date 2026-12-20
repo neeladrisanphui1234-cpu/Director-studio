@@ -58,7 +58,7 @@ export function createBlackSilSoldier(options?: {
 
   const group = new THREE.Group();
   const torso = new THREE.Group();
-  torso.position.y = 0.85;
+  torso.position.y = 0.78;
   group.add(torso);
 
   const disposables: Array<{ dispose: () => void }> = [];
@@ -82,21 +82,34 @@ export function createBlackSilSoldier(options?: {
     return m;
   };
 
-  // Legs (articulated at hip) + boots
-  const leftLeg = makeBox(0.18, 0.72, 0.2, bodyColor, 'uniform');
-  leftLeg.position.set(0, 0.36, 0.14);
+  // Legs (articulated at hip socket y=0.78) + boots grounded cleanly at y=0.0
+  const leftLeg = makeBox(0.19, 0.78, 0.21, bodyColor, 'uniform');
+  leftLeg.position.set(0, 0.39, 0.14);
   group.add(leftLeg);
 
-  const rightLeg = makeBox(0.18, 0.72, 0.2, bodyColor, 'uniform');
-  rightLeg.position.set(0, 0.36, -0.14);
+  const rightLeg = makeBox(0.19, 0.78, 0.21, bodyColor, 'uniform');
+  rightLeg.position.set(0, 0.39, -0.14);
   group.add(rightLeg);
 
-  const bootL = makeBox(0.24, 0.12, 0.21, 0x0e1318);
-  bootL.position.set(0.04, -0.3, 0);
+  const bootL = makeBox(0.24, 0.12, 0.22, 0x0e1318);
+  bootL.position.set(0.04, -0.33, 0);
   leftLeg.add(bootL);
-  const bootR = makeBox(0.24, 0.12, 0.21, 0x0e1318);
-  bootR.position.set(0.04, -0.3, 0);
+  const bootR = makeBox(0.24, 0.12, 0.22, 0x0e1318);
+  bootR.position.set(0.04, -0.33, 0);
   rightLeg.add(bootR);
+
+  // Solid stationary hip socket + torso pelvis + waist belt (zero waist/leg gap in any pose)
+  const hipSocket = makeBox(0.28, 0.18, 0.45, bodyColor, 'uniform');
+  hipSocket.position.set(0, 0.75, 0);
+  group.add(hipSocket);
+
+  const pelvis = makeBox(0.31, 0.24, 0.47, bodyColor, 'uniform');
+  pelvis.position.set(0, -0.02, 0);
+  torso.add(pelvis);
+
+  const belt = makeBox(0.34, 0.07, 0.50, gearColor, 'gear');
+  belt.position.set(0.01, 0.05, 0);
+  torso.add(belt);
 
   // Core torso + blocky shoulder arms (no uncanny fingers)
   const chest = makeBox(0.32, 0.62, 0.48, bodyColor, 'uniform');
@@ -293,6 +306,7 @@ export function createBlackSilSoldier(options?: {
   }
 
   const muzzlePoint = new THREE.Object3D();
+  muzzlePoint.name = 'muzzle_anchor';
   muzzlePoint.position.set(weapon === 'rpg' ? wLen * 0.85 : wLen * 0.94, 0, 0);
   weaponPivot.add(muzzlePoint);
 
@@ -329,32 +343,64 @@ export function updateBlackSilSoldierPose(
 ): void {
   const ph = localT * (pose === 'sprint' ? 13.5 : 8.2) + phaseOffset;
   if (pose === 'march' || pose === 'sprint') {
-    const swing = pose === 'sprint' ? 0.58 : 0.36;
+    const swing = pose === 'sprint' ? 0.52 : 0.32;
     rig.leftLeg.rotation.z = Math.sin(ph) * swing;
     rig.rightLeg.rotation.z = -Math.sin(ph) * swing;
-    rig.torso.position.y = 0.85 + Math.abs(Math.cos(ph)) * 0.06;
-    rig.torso.rotation.z = pose === 'sprint' ? -0.18 : -0.06;
+    rig.torso.position.y = 0.78 + Math.abs(Math.cos(ph)) * 0.04;
+    rig.torso.rotation.z = pose === 'sprint' ? -0.16 : -0.05;
     rig.weaponPivot.position.x = 0.12;
   } else if (pose === 'crouch_cover') {
-    rig.leftLeg.rotation.z = 0.55;
-    rig.rightLeg.rotation.z = -0.35;
-    rig.torso.position.y = 0.56;
-    rig.torso.rotation.z = -0.22;
+    rig.leftLeg.rotation.z = 0.5;
+    rig.rightLeg.rotation.z = -0.3;
+    rig.torso.position.y = 0.58;
+    rig.torso.rotation.z = -0.2;
     rig.weaponPivot.position.x = 0.16;
   } else if (pose === 'fire_burst') {
     const recoil = Math.max(0, Math.sin(localT * 38 + phaseOffset)) * 0.07;
-    rig.leftLeg.rotation.z = 0.15;
-    rig.rightLeg.rotation.z = -0.15;
-    rig.torso.position.y = 0.80;
+    rig.leftLeg.rotation.z = 0.14;
+    rig.rightLeg.rotation.z = -0.14;
+    rig.torso.position.y = 0.76;
     rig.torso.rotation.z = -0.08 + recoil * 0.6;
     rig.weaponPivot.position.x = 0.12 - recoil;
   } else {
     // drop_in (exiting plane/IFV with braced knees)
-    rig.leftLeg.rotation.z = 0.3;
-    rig.rightLeg.rotation.z = 0.2;
-    rig.torso.position.y = 0.78;
+    rig.leftLeg.rotation.z = 0.28;
+    rig.rightLeg.rotation.z = 0.18;
+    rig.torso.position.y = 0.74;
     rig.torso.rotation.z = -0.1;
   }
+}
+
+/**
+ * Deterministic pairwise XZ separation enforcing minimum radius spacing
+ * so squad soldiers (and weapons/packs) never clip through each other.
+ */
+export function enforceSquadMinSeparation(
+  positions: ReadonlyArray<readonly [number, number]>,
+  minDist = 1.35,
+  passes = 8,
+): Array<[number, number]> {
+  const out: Array<[number, number]> = positions.map(([x, z]) => [x, z]);
+  for (let p = 0; p < passes; p++) {
+    for (let i = 0; i < out.length; i++) {
+      for (let j = i + 1; j < out.length; j++) {
+        const dx = out[j][0] - out[i][0];
+        const dz = out[j][1] - out[i][1];
+        const dist = Math.hypot(dx, dz);
+        if (dist < minDist) {
+          const ang = (i * 2.1 + j * 3.7 + p * 0.5) % (Math.PI * 2);
+          const nx = dist > 1e-4 ? dx / dist : Math.cos(ang);
+          const nz = dist > 1e-4 ? dz / dist : Math.sin(ang);
+          const push = (minDist - dist) * 0.5;
+          out[i][0] -= nx * push;
+          out[i][1] -= nz * push;
+          out[j][0] += nx * push;
+          out[j][1] += nz * push;
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /**

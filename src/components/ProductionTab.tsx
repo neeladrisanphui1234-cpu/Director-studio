@@ -1081,6 +1081,29 @@ export function ProductionTab({
     });
   }, [allCatalogScenes, sceneGroupFilter, sceneQuery]);
 
+  const all3DActionKeys = useMemo(() => Object.keys(ACTION_REGISTRY), []);
+
+  const filtered3DActions = useMemo(() => {
+    const q = sceneQuery.trim().toLowerCase();
+    return all3DActionKeys
+      .map((key, idx) => ({ entry: ACTION_REGISTRY[key], index: idx + 1 }))
+      .filter(({ entry, index }) => {
+        if (!entry) return false;
+        if (!q) return true;
+        return (
+          entry.id.toLowerCase().includes(q) ||
+          entry.title.toLowerCase().includes(q) ||
+          entry.shortLabel.toLowerCase().includes(q) ||
+          entry.subtitle.toLowerCase().includes(q) ||
+          String(index).padStart(2, '0').includes(q)
+        );
+      });
+  }, [all3DActionKeys, sceneQuery]);
+
+  const [selected3DActionKey, setSelected3DActionKey] = useState<string>(
+    () => Object.keys(ACTION_REGISTRY)[0] ?? 'NAVAL_MISSILE_STRIKE',
+  );
+
   /** Fires a crisp scene SFX cue immediately when tapping or scrolling through Sustain Scenes. */
   const triggerSustainSceneAudition = useCallback(
     (item: { id: SceneId; archetype: string }, customSfx?: string) => {
@@ -2239,6 +2262,36 @@ export function ProductionTab({
     setShots((prev) => [...prev, { ...nextBeat, beatNumber: prev.length + 1 }]);
     setMode('sequence');
     setStatus(`Added 3D beat: ${entry.title}`);
+  }, []);
+
+  const handleSelect3DActionScene = useCallback((actionKey: string) => {
+    const entry = ACTION_REGISTRY[actionKey];
+    if (!entry) return;
+    setSelected3DActionKey(actionKey);
+    const nextBeat: ShotCue = {
+      sceneId: resolveActionPresetCatalogSceneId(entry.id),
+      actionPreset: entry.id,
+      durationSec: clampDioramaDuration(entry.defaults.duration),
+      explicitDuration: true,
+      mood: defaultMoodForTerrain(entry.defaults.world.terrain),
+      speed: 1.0,
+      world: { ...entry.defaults.world },
+      camoA: entry.defaults.camoA,
+      camoB: entry.defaults.camoB,
+      flagA: entry.defaults.flagA,
+      flagB: entry.defaults.flagB,
+      camera: {
+        mode: entry.defaults.camera?.mode ?? 'auto',
+        fov: clampDioramaFov(entry.defaults.camera?.fov ?? 42),
+      },
+      seed: entry.defaults.seed,
+      voText: entry.title,
+    };
+    setShots([{ ...nextBeat, beatNumber: 1 }]);
+    setMode('sequence');
+    setPlaying(true);
+    timeRef.current = 0;
+    setStatus(`Previewing 3D action scene: ${entry.id}`);
   }, []);
 
   const appliedSceneReqNonceRef = useRef<number>(-1);
@@ -4115,19 +4168,67 @@ export function ProductionTab({
                   </div>
                 </section>
 
-                {/* Sustain Scenes Browser + Swipe Carousel (Fires mapped SFX on tap OR scroll!) */}
+                {/* Sustain Scenes Browser + Swipe Carousel (2D Maps/Charts OR all 3D ACTION_REGISTRY scenes) */}
                 <section className="space-y-3 rounded-xl border border-white/10 bg-slate-900/55 p-3.5">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-xs font-semibold text-slate-200">
-                      2D Maps &amp; Charts ({filteredScenes.length})
+                      {renderMode === '3D'
+                        ? `3D Action Scenes (${filtered3DActions.length})`
+                        : `2D Maps & Charts (${filteredScenes.length})`}
                     </h3>
                     <span className="text-[10px] text-slate-400">
-                      Vox maps &amp; charts only · 3D is default
+                      {renderMode === '3D'
+                        ? 'All ACTION_REGISTRY scenes selectable'
+                        : 'Vox maps & charts only · 3D is default'}
                     </span>
                   </div>
 
+                  {/* Mode-aware Scene Picker Dropdown */}
+                  {renderMode === '3D' ? (
+                    <select
+                      value={selected3DActionKey}
+                      disabled={exporting}
+                      onChange={(e) => handleSelect3DActionScene(e.target.value)}
+                      className="min-h-[38px] w-full rounded-xl border border-amber-400/40 bg-black/55 px-3 text-xs font-medium text-amber-100 outline-none focus:border-amber-400"
+                    >
+                      {all3DActionKeys.map((key) => {
+                        const entry = ACTION_REGISTRY[key];
+                        return (
+                          <option key={key} value={key}>
+                            {key} — {entry?.title ?? key}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  ) : (
+                    <select
+                      value={allCatalogScenes.some((s) => s.id === sceneId) ? sceneId : (allCatalogScenes[0]?.id ?? sceneId)}
+                      disabled={exporting}
+                      onChange={(e) => {
+                        const nextId = e.target.value as SceneId;
+                        const guarded = applyEraGuardrails(nextId, eraRef.current);
+                        const targetDef = getSceneById(guarded.sceneId);
+                        lastCarouselSfxIdRef.current = targetDef.id;
+                        stopPreviewVo(false);
+                        unlockPreviewSound();
+                        setSceneId(targetDef.id);
+                        setMode('scene');
+                        setPlaying(true);
+                        timeRef.current = 0;
+                        triggerSustainSceneAudition(targetDef);
+                      }}
+                      className="min-h-[38px] w-full rounded-xl border border-sky-400/35 bg-black/55 px-3 text-xs font-medium text-sky-100 outline-none focus:border-sky-400"
+                    >
+                      {allCatalogScenes.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.id} — {s.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
                   {/* Horizontal Snap Carousel with Scroll + Tap SFX Audition */}
-                  {filteredScenes.length > 0 && (
+                  {renderMode === '2D' && filteredScenes.length > 0 && (
                     <div
                       ref={carouselRef}
                       onPointerDown={() => {
@@ -4221,7 +4322,11 @@ export function ProductionTab({
                       type="search"
                       value={sceneQuery}
                       onChange={(e) => setSceneQuery(e.target.value)}
-                      placeholder={`Search ${allCatalogScenes.length} scenes...`}
+                      placeholder={
+                        renderMode === '3D'
+                          ? `Search ${all3DActionKeys.length} 3D action scenes...`
+                          : `Search ${allCatalogScenes.length} scenes...`
+                      }
                       className="min-h-[42px] w-full rounded-xl border border-white/15 bg-black/45 px-3.5 pr-10 text-sm text-white placeholder:text-slate-400 outline-none focus:border-sky-400"
                     />
                     {sceneQuery && (
@@ -4236,37 +4341,69 @@ export function ProductionTab({
                     )}
                   </div>
 
-                  {/* Horizontal Group Filter Row */}
-                  <div className="flex gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                    <button
-                      type="button"
-                      onClick={() => setSceneGroupFilter('ALL')}
-                      className={`min-h-[36px] shrink-0 rounded-lg px-3 text-xs font-medium whitespace-nowrap transition ${
-                        sceneGroupFilter === 'ALL'
-                          ? 'bg-sky-600 text-white'
-                          : 'bg-white/5 text-slate-300 hover:bg-white/15'
-                      }`}
-                    >
-                      All ({allCatalogScenes.length})
-                    </button>
-                    {ACTIVE_2D_GROUP_ORDER.map((g) => (
+                  {/* Horizontal Group Filter Row (2D only) */}
+                  {renderMode === '2D' && (
+                    <div className="flex gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                       <button
-                        key={g}
                         type="button"
-                        onClick={() => setSceneGroupFilter(g)}
+                        onClick={() => setSceneGroupFilter('ALL')}
                         className={`min-h-[36px] shrink-0 rounded-lg px-3 text-xs font-medium whitespace-nowrap transition ${
-                          sceneGroupFilter === g
+                          sceneGroupFilter === 'ALL'
                             ? 'bg-sky-600 text-white'
                             : 'bg-white/5 text-slate-300 hover:bg-white/15'
                         }`}
                       >
-                        {GROUP_SHORT_LABELS[g]}
+                        All ({allCatalogScenes.length})
                       </button>
-                    ))}
-                  </div>
+                      {ACTIVE_2D_GROUP_ORDER.map((g) => (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => setSceneGroupFilter(g)}
+                          className={`min-h-[36px] shrink-0 rounded-lg px-3 text-xs font-medium whitespace-nowrap transition ${
+                            sceneGroupFilter === g
+                              ? 'bg-sky-600 text-white'
+                              : 'bg-white/5 text-slate-300 hover:bg-white/15'
+                          }`}
+                        >
+                          {GROUP_SHORT_LABELS[g]}
+                        </button>
+                      ))}
+                    </div>
+                  )}
 
                   {/* Scene Grid */}
-                  {filteredScenes.length === 0 ? (
+                  {renderMode === '3D' ? (
+                    filtered3DActions.length === 0 ? (
+                      <p className="py-6 text-center text-xs text-slate-400">
+                        No 3D action scenes matched "{sceneQuery}".
+                      </p>
+                    ) : (
+                      <div className="grid max-h-[320px] grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2 xl:grid-cols-3">
+                        {filtered3DActions.map(({ entry, index }) => {
+                          const active = selected3DActionKey === entry.id && mode === 'sequence';
+                          return (
+                            <button
+                              key={entry.id}
+                              type="button"
+                              disabled={exporting}
+                              onClick={() => handleSelect3DActionScene(entry.id)}
+                              className={`flex min-h-[42px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
+                                active
+                                  ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                                  : 'border-white/10 bg-black/30 text-slate-200 hover:bg-white/10'
+                              }`}
+                            >
+                              <span className="shrink-0 font-mono text-[10px] text-amber-400 tabular-nums">
+                                {String(index).padStart(2, '0')}
+                              </span>
+                              <span className="truncate font-medium">{entry.shortLabel || entry.title}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )
+                  ) : filteredScenes.length === 0 ? (
                     <p className="py-6 text-center text-xs text-slate-400">
                       No scenes matched "{sceneQuery}".
                     </p>

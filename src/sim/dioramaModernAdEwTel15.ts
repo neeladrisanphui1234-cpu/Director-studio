@@ -215,6 +215,7 @@ function buildS400Tel(g: THREE.Group, m: MatSet): (t: number) => void {
     backblastAnchors.push(bAnchor);
   }
   const muzzleAnchor = launchTubeAnchors[2];
+  muzzleAnchor.name = 'muzzle_anchor';
   const launchFx = createBarrelFxRig(muzzleAnchor, 1.15, 0xffaa33);
   chassis.add(tubes);
   g.userData.weaponAnchors = {
@@ -262,6 +263,7 @@ function buildPatriotQuadLauncher(g: THREE.Group, m: MatSet): (t: number) => voi
     const ba = new THREE.Object3D(); ba.position.set(-1.12, dy, dz); pack.add(ba); backblastAnchors.push(ba);
   }
   const muzzle = launchTubeAnchors[2];
+  muzzle.name = 'muzzle_anchor';
   const fx = createBarrelFxRig(muzzle, 0.95, 0xffaa33);
   chassis.add(pack);
   g.userData.weaponAnchors = {
@@ -298,7 +300,7 @@ function buildPantsirSpaag(g: THREE.Group, m: MatSet): (t: number) => void {
   addCelMesh(barrelGrp, gunGeo, m.dark, m.ink, { x: 0.92, z: 0.48 });
   addCelMesh(barrelGrp, gunGeo, m.dark, m.ink, { x: 0.92, z: -0.48 });
   const muzzleL = new THREE.Object3D(); muzzleL.position.set(1.88, 0, -0.48); barrelGrp.add(muzzleL);
-  const muzzleR = new THREE.Object3D(); muzzleR.position.set(1.88, 0, 0.48); barrelGrp.add(muzzleR);
+  const muzzleR = new THREE.Object3D(); muzzleR.name = 'muzzle_anchor'; muzzleR.position.set(1.88, 0, 0.48); barrelGrp.add(muzzleR);
   const fxL = createBarrelFxRig(muzzleL, 0.62, 0xffd166);
   const fxR = createBarrelFxRig(muzzleR, 0.62, 0xffd166);
   turret.add(barrelGrp);
@@ -355,6 +357,7 @@ function buildCoastalAshmBattery(g: THREE.Group, m: MatSet): (t: number) => void
     const ba = new THREE.Object3D(); ba.position.set(-0.4, 0.48, dz); pod.add(ba); backblastAnchors.push(ba);
   }
   const muzzle = launchTubeAnchors[0];
+  muzzle.name = 'muzzle_anchor';
   const fx = createBarrelFxRig(muzzle, 0.95, 0xffa62b);
   chassis.add(pod);
   g.userData.weaponAnchors = {

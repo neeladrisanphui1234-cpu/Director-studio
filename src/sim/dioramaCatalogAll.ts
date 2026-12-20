@@ -4,6 +4,10 @@ import {
   buildEraAsset,
 } from './dioramaEraPacks';
 import {
+  disposeGlbGroup,
+  trySwapAssetWithHeroGlb,
+} from './glbHeroLoader';
+import {
   ENV_PROP_IDS,
   type EnvPropId,
   buildEnvProp,
@@ -58,6 +62,7 @@ import {
   type BlackSoldierRig,
   type SoldierActionPose,
   createBlackSilSoldier,
+  enforceSquadMinSeparation,
   updateBlackSilSoldierPose,
 } from './dioramaBlackSilSoldiers';
 import {
@@ -532,25 +537,45 @@ export function createCatalogAsset(id: string, scale = 1): CatalogAssetHandle {
         group = root;
         break;
       } else if (k === 'squad_rifle_team') {
-        addBlack({ helmet: 'officer_cap', weapon: 'smg_officer', hasPlateCarrier: false }, 0.8, 0, 'march');
-        addBlack({ helmet: 'ops_core', weapon: 'rifle', hasPlateCarrier: true }, 0.1, 0.95, 'march');
-        addBlack({ helmet: 'nvg_quad', weapon: 'lmg', hasPlateCarrier: true }, -0.25, -0.95, 'fire_burst');
-        addBlack({ helmet: 'ops_core', weapon: 'rifle', hasPlateCarrier: true, hasRadioPack: true }, -0.9, 0.25, 'march');
+        const pts = enforceSquadMinSeparation(
+          [
+            [0.95, 0],
+            [0.1, 1.15],
+            [-0.25, -1.15],
+            [-1.1, 0.25],
+          ],
+          1.35,
+        );
+        addBlack({ helmet: 'officer_cap', weapon: 'smg_officer', hasPlateCarrier: false }, pts[0][0], pts[0][1], 'march');
+        addBlack({ helmet: 'ops_core', weapon: 'rifle', hasPlateCarrier: true }, pts[1][0], pts[1][1], 'march');
+        addBlack({ helmet: 'nvg_quad', weapon: 'lmg', hasPlateCarrier: true }, pts[2][0], pts[2][1], 'fire_burst');
+        addBlack({ helmet: 'ops_core', weapon: 'rifle', hasPlateCarrier: true, hasRadioPack: true }, pts[3][0], pts[3][1], 'march');
       } else if (k === 'squad_at_team') {
-        addBlack({ helmet: 'ops_core', weapon: 'rpg', hasPlateCarrier: true, hasRpgPack: true }, 0.55, 0, 'fire_burst');
-        addBlack({ helmet: 'boonie_hood', weapon: 'sniper', hasPlateCarrier: true }, -0.35, 0.95, 'crouch_cover');
-        addBlack({ helmet: 'ops_core', weapon: 'rifle', hasPlateCarrier: true, hasRadioPack: true }, -0.5, -0.95, 'march');
+        const pts = enforceSquadMinSeparation(
+          [
+            [0.75, 0],
+            [-0.45, 1.15],
+            [-0.65, -1.15],
+          ],
+          1.35,
+        );
+        addBlack({ helmet: 'ops_core', weapon: 'rpg', hasPlateCarrier: true, hasRpgPack: true }, pts[0][0], pts[0][1], 'fire_burst');
+        addBlack({ helmet: 'boonie_hood', weapon: 'sniper', hasPlateCarrier: true }, pts[1][0], pts[1][1], 'crouch_cover');
+        addBlack({ helmet: 'ops_core', weapon: 'rifle', hasPlateCarrier: true, hasRadioPack: true }, pts[2][0], pts[2][1], 'march');
       } else if (k === 'squad_silhouette_rifle') {
         const s = createSilhouetteSoldier(0x38bdf8, 1.0);
         root.add(s);
         sils.push(s);
       } else if (k === 'squad_silhouette_team') {
-        const offsets: Array<[number, number]> = [
-          [0.75, -0.35],
-          [0.2, 0.85],
-          [-0.45, -0.85],
-          [-0.85, 0.45],
-        ];
+        const offsets = enforceSquadMinSeparation(
+          [
+            [0.9, -0.45],
+            [0.25, 1.05],
+            [-0.55, -1.05],
+            [-1.05, 0.5],
+          ],
+          1.35,
+        );
         for (const [ox, oz] of offsets) {
           const s = createSilhouetteSoldier(0x38bdf8, 0.95);
           s.position.set(ox, 0, oz);
@@ -592,6 +617,10 @@ export function createCatalogAsset(id: string, scale = 1): CatalogAssetHandle {
     group.scale.setScalar(scale);
   }
 
+  let disposed = false;
+  const baseDispose = dispose;
+  trySwapAssetWithHeroGlb(entry.id, group, () => disposed);
+
   return {
     id: entry.id,
     category: entry.category,
@@ -599,6 +628,15 @@ export function createCatalogAsset(id: string, scale = 1): CatalogAssetHandle {
     group,
     monumentalEligible,
     update,
-    dispose,
+    dispose: () => {
+      disposed = true;
+      for (const child of [...group.children]) {
+        if (child.userData?.isHeroGlb) {
+          group.remove(child);
+          disposeGlbGroup(child);
+        }
+      }
+      baseDispose();
+    },
   };
 }

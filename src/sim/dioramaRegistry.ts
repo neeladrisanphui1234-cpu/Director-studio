@@ -2349,6 +2349,37 @@ export const ACTION_REGISTRY: Record<string, ActionRegistryEntry> = {
   },
 };
 
+/**
+ * 90/10 Architecture — The 5 reusable 3D close-up presets exposed in UI pickers:
+ *  1) Launch/hatch-pop close-up      -> TEL_BALLISTIC_LAUNCH
+ *  2) Radar/sensor lock-on reticle   -> RADAR_WALL_ALERT_LOCK
+ *  3) Bunker/war-room countdown      -> BUNKER_LAUNCH_COUNTDOWN
+ *  4) Submarine emergency surface    -> SUBMARINE_EMERGENCY_SURFACE
+ *  5) Hero oil-tank/impact explosion -> HARBOR_OIL_STRIKE
+ */
+export const REUSABLE_CLOSEUP_PRESET_ORDER = [
+  'TEL_BALLISTIC_LAUNCH',
+  'RADAR_WALL_ALERT_LOCK',
+  'BUNKER_LAUNCH_COUNTDOWN',
+  'SUBMARINE_EMERGENCY_SURFACE',
+  'HARBOR_OIL_STRIKE',
+] as const;
+
+export const REUSABLE_CLOSEUP_PRESET_IDS: ReadonlySet<string> = new Set(
+  REUSABLE_CLOSEUP_PRESET_ORDER,
+);
+
+export function isReusableCloseUpPreset(id: string | undefined): boolean {
+  if (!id) return false;
+  return REUSABLE_CLOSEUP_PRESET_IDS.has(id.trim().toUpperCase().replace(/[\s-]+/g, '_'));
+}
+
+export function getActiveCloseUpPresets(): ActionRegistryEntry[] {
+  return REUSABLE_CLOSEUP_PRESET_ORDER.map((id) => ACTION_REGISTRY[id]).filter(
+    (entry): entry is ActionRegistryEntry => Boolean(entry),
+  );
+}
+
 export function registerActionPreset(entry: ActionRegistryEntry): void {
   ACTION_REGISTRY[entry.id] = entry;
 }

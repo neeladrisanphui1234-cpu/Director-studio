@@ -220,7 +220,7 @@ export default function App() {
     return new URLSearchParams(window.location.search).get('oceanStage') === '1';
   });
   const [dioramaShellTab, setDioramaShellTab] = useState<PreviewShellTab | null>(() => {
-    if (typeof window === 'undefined') return null;
+    if (typeof window === 'undefined') return 'stage_lab';
     const params = new URLSearchParams(window.location.search);
     if (params.get('actionViewer') === '1' || params.get('diorama') === '1') return 'action';
     if (params.get('seaAssets') === '1') return 'sea';
@@ -228,7 +228,8 @@ export default function App() {
     if (params.get('groundAssets') === '1') return 'ground';
     if (params.get('spaceAssets') === '1') return 'space';
     if (params.get('worldAssets') === '1') return 'world';
-    return null;
+    if (params.get('oceanStage') === '1' || loadInitialManifestFromUrl()) return null;
+    return 'stage_lab';
   });
   const [dioramaInitialPreset, setDioramaInitialPreset] = useState<ActionPresetId | undefined>(
     undefined,
