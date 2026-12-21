@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
@@ -159,6 +159,10 @@ import {
   type TacConsoleRunnerHandle,
   createTacConsoleRunner,
 } from '../sim/tacConsoleRunner';
+import {
+  type SelfTestReport,
+  runHeadlessSelfTest,
+} from '../sim/tacSelfTest';
 import {
   EMPTY_TAC_OVERLAY,
   type ProjectedTacCallout,
@@ -455,6 +459,57 @@ export const StageLabPanel: React.FC<{
     Map<string, 'ok' | 'fallback' | 'missing' | 'procedural'>
   >(() => new Map());
   const [glbProbing, setGlbProbing] = useState<boolean>(false);
+
+  // 4) 1-tap Headless 16s Self-Test state
+  const [selfTestRunning, setSelfTestRunning] = useState<boolean>(false);
+  const [selfTestReport, setSelfTestReport] = useState<SelfTestReport | null>(null);
+  const [selfTestOpen, setSelfTestOpen] = useState<boolean>(false);
+  const [selfTestCopied, setSelfTestCopied] = useState<boolean>(false);
+
+  const copySelfTestSummary = useCallback(async (text: string) => {
+    let copied = false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setSelfTestCopied(true);
+      window.setTimeout(() => setSelfTestCopied(false), 2400);
+    }
+  }, []);
+
+  const handleRunSelfTest = useCallback(async () => {
+    if (selfTestRunning) return;
+    setSelfTestRunning(true);
+    setSelfTestCopied(false);
+    try {
+      const report = await runHeadlessSelfTest();
+      setSelfTestReport(report);
+      setSelfTestOpen(true);
+      void copySelfTestSummary(report.summaryText);
+    } finally {
+      setSelfTestRunning(false);
+    }
+  }, [copySelfTestSummary, selfTestRunning]);
 
   useEffect(() => {
     persistSavedTacScripts(savedScripts);
@@ -4572,6 +4627,26 @@ export const StageLabPanel: React.FC<{
                         : 'Ready'}
                 </span>
               </button>
+              <button
+                type="button"
+                disabled={selfTestRunning}
+                onClick={() => void handleRunSelfTest()}
+                title="Run headless 16s smoke self-test (480 frames @ 30fps) and copy PASS/FAIL summary"
+                className={`px-2 py-1 rounded text-[11px] font-semibold border transition flex items-center gap-1.5 disabled:opacity-60 ${
+                  selfTestReport
+                    ? selfTestReport.ok
+                      ? 'bg-emerald-950/80 text-emerald-200 border-emerald-500/70 hover:bg-emerald-900/70'
+                      : 'bg-rose-950/85 text-rose-200 border-rose-500/80 hover:bg-rose-900/70'
+                    : 'bg-slate-900 text-cyan-200 border-cyan-500/60 hover:bg-slate-800'
+                }`}
+              >
+                <span>{selfTestRunning ? 'Testing…' : 'Self-Test'}</span>
+                {selfTestReport && !selfTestRunning && (
+                  <span className="font-mono text-[10px]">
+                    {selfTestCopied ? 'Copied' : selfTestReport.ok ? 'PASS' : 'FAIL'}
+                  </span>
+                )}
+              </button>
             </div>
 
             {/* 1) Saved Scripts Drawer (localStorage) */}
@@ -4794,6 +4869,58 @@ export const StageLabPanel: React.FC<{
                     ))}
                   </div>
                 )}
+              </div>
+            )}
+
+            {/* 4) Compact Headless 16s Self-Test Summary Card */}
+            {selfTestOpen && selfTestReport && (
+              <div
+                className={`flex flex-col gap-1.5 rounded border p-2 text-[11px] font-mono shrink-0 ${
+                  selfTestReport.ok
+                    ? 'border-emerald-500/60 bg-emerald-950/35'
+                    : 'border-rose-500/70 bg-rose-950/40'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`text-[10px] font-bold uppercase tracking-wider ${
+                      selfTestReport.ok ? 'text-emerald-300' : 'text-rose-300'
+                    }`}
+                  >
+                    Self-Test {selfTestReport.ok ? 'PASS' : 'FAIL'} · {selfTestReport.frames}f · {selfTestReport.elapsedMs}ms
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void copySelfTestSummary(selfTestReport.summaryText)}
+                      className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 text-[10px]"
+                    >
+                      {selfTestCopied ? 'Copied!' : 'Copy'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelfTestOpen(false)}
+                      className="px-1.5 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[10px]"
+                      title="Hide Self-Test card"
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  {selfTestReport.checks.map((chk) => (
+                    <div
+                      key={chk.id}
+                      className={`flex items-start gap-1.5 text-[10px] leading-snug ${
+                        chk.pass ? 'text-emerald-200' : 'text-rose-200'
+                      }`}
+                    >
+                      <span className="font-bold shrink-0">{chk.pass ? 'PASS' : 'FAIL'}</span>
+                      <span className="text-slate-300 shrink-0">{chk.label}:</span>
+                      <span className="break-words">{chk.detail}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 
