@@ -82,27 +82,27 @@ interface MatSet {
 }
 
 function makeMats(opts?: V50AssetOptions): MatSet {
-  const hullHex = opts?.hullHex ?? 0x5d646d;
-  const accentHex = opts?.accentHex ?? 0xd97706;
+  const hullHex = opts?.hullHex ?? 0x76808c;
+  const accentHex = opts?.accentHex ?? 0xe08a1e;
   const emissiveHex = opts?.emissiveHex ?? 0xfbbf24;
   const inkHex = opts?.inkHex ?? V50_INK_HEX;
   return {
-    concrete: makeToonMat(0x80858a),
+    concrete: makeToonMat(0xb2b9c2),
     hull: makeToonMat(hullHex),
     accent: makeToonMat(accentHex),
-    dark: makeToonMat(0x1e242c),
+    dark: makeToonMat(0x4a5564),
     emissive: makeToonMat(emissiveHex, { emissive: emissiveHex, emissiveIntensity: 1.25 }),
-    decal: makeDecalMat(0x262c34),
+    decal: makeDecalMat(0x485260),
     ink: makeInkMat(inkHex, 0.94),
   };
 }
 
 function buildHas(g: THREE.Group, m: MatSet): (t: number) => void {
-  addCelPad(g, 5.8, 4.8, 0x262c34, m.ink, 0xd97706);
+  addCelPad(g, 5.8, 4.8, 0x56606d, m.ink, 0xe08a1e);
   // Real extruded thick concrete arch shelter shell + buttress ribs
   addCelMesh(g, createArchShellGeo(4.45, 2.02, 0.36, 14), m.concrete, m.ink, { edgeDeg: 24 });
   for (const bx of [-1.45, 0, 1.45]) {
-    addCelMesh(g, createArchShellGeo(0.28, 2.12, 0.14, 12), m.dark, m.ink, { x: bx, edgeDeg: 28 });
+    addCelMesh(g, createArchShellGeo(0.28, 2.12, 0.14, 12), m.hull, m.ink, { x: bx, edgeDeg: 28 });
   }
   const doorL = addCelMesh(g, createBeveledBoxGeo(0.3, 1.56, 1.52, 0.04), m.dark, m.ink, { x: 2.26, y: 0.78, z: -0.76 });
   const doorR = addCelMesh(g, createBeveledBoxGeo(0.3, 1.56, 1.52, 0.04), m.dark, m.ink, { x: 2.26, y: 0.78, z: 0.76 });

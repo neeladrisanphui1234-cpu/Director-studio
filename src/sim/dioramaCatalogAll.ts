@@ -499,6 +499,7 @@ export function createCatalogAsset(id: string, scale = 1): CatalogAssetHandle {
         const rig = createBlackSilSoldier(opts);
         rig.group.position.set(x, 0, z);
         rig.group.userData.pose = pose;
+        rig.group.userData.isIndividualSoldier = true;
         root.add(rig.group);
         rigs.push(rig);
         return rig;
@@ -539,12 +540,12 @@ export function createCatalogAsset(id: string, scale = 1): CatalogAssetHandle {
       } else if (k === 'squad_rifle_team') {
         const pts = enforceSquadMinSeparation(
           [
-            [0.95, 0],
-            [0.1, 1.15],
-            [-0.25, -1.15],
-            [-1.1, 0.25],
+            [0.65, -0.35],
+            [-0.55, -0.35],
+            [0.55, 0.85],
+            [-0.65, 0.85],
           ],
-          1.35,
+          1.2,
         );
         addBlack({ helmet: 'officer_cap', weapon: 'smg_officer', hasPlateCarrier: false }, pts[0][0], pts[0][1], 'march');
         addBlack({ helmet: 'ops_core', weapon: 'rifle', hasPlateCarrier: true }, pts[1][0], pts[1][1], 'march');
@@ -553,32 +554,34 @@ export function createCatalogAsset(id: string, scale = 1): CatalogAssetHandle {
       } else if (k === 'squad_at_team') {
         const pts = enforceSquadMinSeparation(
           [
-            [0.75, 0],
-            [-0.45, 1.15],
-            [-0.65, -1.15],
+            [0.6, 0],
+            [-0.6, 0.65],
+            [-0.6, -0.65],
           ],
-          1.35,
+          1.2,
         );
         addBlack({ helmet: 'ops_core', weapon: 'rpg', hasPlateCarrier: true, hasRpgPack: true }, pts[0][0], pts[0][1], 'fire_burst');
         addBlack({ helmet: 'boonie_hood', weapon: 'sniper', hasPlateCarrier: true }, pts[1][0], pts[1][1], 'crouch_cover');
         addBlack({ helmet: 'ops_core', weapon: 'rifle', hasPlateCarrier: true, hasRadioPack: true }, pts[2][0], pts[2][1], 'march');
       } else if (k === 'squad_silhouette_rifle') {
         const s = createSilhouetteSoldier(0x38bdf8, 1.0);
+        s.userData.isIndividualSoldier = true;
         root.add(s);
         sils.push(s);
       } else if (k === 'squad_silhouette_team') {
         const offsets = enforceSquadMinSeparation(
           [
-            [0.9, -0.45],
-            [0.25, 1.05],
-            [-0.55, -1.05],
-            [-1.05, 0.5],
+            [0.6, -0.6],
+            [-0.6, -0.6],
+            [0.6, 0.6],
+            [-0.6, 0.6],
           ],
-          1.35,
+          1.2,
         );
         for (const [ox, oz] of offsets) {
-          const s = createSilhouetteSoldier(0x38bdf8, 0.95);
+          const s = createSilhouetteSoldier(0x38bdf8, 1.0);
           s.position.set(ox, 0, oz);
+          s.userData.isIndividualSoldier = true;
           root.add(s);
           sils.push(s);
         }
@@ -598,9 +601,7 @@ export function createCatalogAsset(id: string, scale = 1): CatalogAssetHandle {
       } else if (sils.length > 0) {
         update = (t: number) => {
           for (let i = 0; i < sils.length; i++) {
-            updateSoldierPose(sils[i], i % 2 === 0 ? 'march' : 'fire_burst', t * 6.5 + i * 1.1, {
-              recoil: Math.max(0, Math.sin(t * 14 + i)),
-            });
+            updateSoldierPose(sils[i], 'march', t * 6.5 + i * 1.1);
           }
         };
       }

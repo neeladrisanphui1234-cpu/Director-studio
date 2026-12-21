@@ -2,14 +2,17 @@ import {
   type TerrainHeightKind,
   type Vec3,
   sampleGroundHeight,
+  sampleGroundNormal,
 } from './dioramaCollisionAndPhysics';
-export { sampleGroundHeight };
+export { sampleGroundHeight, sampleGroundNormal };
 import {
   type LightingMoodId,
   normalizeLightingMoodId,
 } from './dioramaLightingPresets';
 import { evalImpactFeedback } from './dioramaDestructionAndFX';
 import { resolveWeaponHardpoints } from './dioramaWeaponHardpoints';
+import { type VoxMapSpec, buildDefaultVoxMapSpec } from './voxMaps';
+export { buildDefaultVoxMapSpec, type VoxMapSpec };
 
 // ============================================================================
 // TAC-DSL Schema & Types (Pure Deterministic f(t), zero Math.random())
@@ -31,7 +34,10 @@ export type TacOrderKind =
   | 'EXPLODE'
   | 'FLARES'
   | 'SEARCHLIGHTS'
-  | 'GUN_FLASH';
+  | 'GUN_FLASH'
+  | 'DROP_IN'
+  | 'ASSEMBLE'
+  | 'EXPLODE_VIEW';
 
 export type TacCameraPreset =
   | 'WIDE_LOW'
@@ -41,7 +47,12 @@ export type TacCameraPreset =
   | 'IMPACT_SHAKE'
   | 'FLYBY'
   | 'TOPDOWN'
-  | 'FLIR';
+  | 'FLIR'
+  | 'ORBIT_360'
+  | 'MISSILE_CAM'
+  | 'MAP_ZOOM';
+
+export type TacFilterMode = 'NVG' | 'FLIR_WHITE' | 'FLIR_BLACK' | 'BODYCAM' | 'NONE';
 
 export interface TacDiagnostic {
   line: number;
@@ -59,6 +70,7 @@ export interface TacSpawnDef {
   maxHp: number;
   radius: number;
   line: number;
+  spawnAt?: number;
 }
 
 export interface TacOrder {
@@ -82,6 +94,9 @@ export interface TacOrder {
   rollRad?: number;
   recoil?: number;
   dur?: number;
+  height?: number;
+  spread?: number;
+  reloadSec?: number;
 }
 
 export interface TacCameraCue {
@@ -94,6 +109,40 @@ export interface TacCameraCue {
   secondaryId?: string;
   fov: number;
   gun?: string;
+  speed?: number;
+  height?: number;
+}
+
+export interface TacFilterCue {
+  id: string;
+  seq: number;
+  line: number;
+  t: number;
+  mode: TacFilterMode;
+  dur?: number;
+}
+
+export interface TacXrayCue {
+  id: string;
+  seq: number;
+  line: number;
+  t: number;
+  actorId: string;
+  dur: number;
+  slow: number;
+}
+
+export interface TacHudStatCue {
+  id: string;
+  seq: number;
+  line: number;
+  t: number;
+  label: string;
+  clear: boolean;
+  value: number;
+  prefix: string;
+  suffix: string;
+  tickDur: number;
 }
 
 export interface TacOverlayCue {
@@ -101,11 +150,14 @@ export interface TacOverlayCue {
   seq: number;
   line: number;
   t: number;
-  kind: 'RADAR' | 'LENS_SMEAR';
+  kind: 'RADAR' | 'LENS_SMEAR' | 'VOX_MAP';
   title: string;
   blips: string[];
   dur: number;
+  voxMapSpec?: VoxMapSpec;
 }
+
+export type TacCalloutSize = 'sm' | 'md' | 'lg';
 
 export interface TacCalloutCue {
   id: string;
@@ -115,6 +167,7 @@ export interface TacCalloutCue {
   text: string;
   unitId: string;
   dur: number;
+  size?: TacCalloutSize;
 }
 
 export interface TacLockCue {
@@ -126,7 +179,7 @@ export interface TacLockCue {
   dur: number;
 }
 
-export type TacWeaponKind = 'apfsds' | 's24' | 'sam' | 'shell' | 'geyser';
+export type TacWeaponKind = 'apfsds' | 's24' | 'sam' | 'shell' | 'geyser' | 'kinetic_rod';
 
 export interface TacDerivedImpact {
   id: string;
@@ -146,6 +199,8 @@ export interface TacDerivedImpact {
   impactPos: Vec3;
   arcHeight: number;
   recoil: number;
+  isBallisticDrop?: boolean;
+  launchVelXZ?: { x: number; z: number };
 }
 
 export interface TacDamageEvent {
@@ -186,6 +241,9 @@ export interface CompiledTacTimeline {
   overlays: TacOverlayCue[];
   callouts: TacCalloutCue[];
   locks: TacLockCue[];
+  filters: TacFilterCue[];
+  xrays: TacXrayCue[];
+  hudStats: TacHudStatCue[];
   derivedImpacts: TacDerivedImpact[];
   damageEvents: TacDamageEvent[];
   unitDestructions: Record<string, TacUnitDestructionMeta>;
@@ -230,6 +288,14 @@ export interface EvaluatedTacUnit {
   evading: boolean;
   evadeFx?: string;
   activeOrder: TacOrderKind;
+  speed: number;
+  visible: boolean;
+  explodedAmount: number;
+  explodedSpread?: number;
+  aimYawDeltaRad: number;
+  dropTouchdownAge: number | null;
+  moveLeanPitch: number;
+  moveLeanRoll: number;
 }
 
 export interface EvaluatedTacProjectile {
@@ -253,14 +319,115 @@ export interface EvaluatedTacProjectile {
   impactPos: Vec3;
 }
 
+export const TAC_ARENA_HALF_M = 400;
+export const TAC_SKY_CEILING_M = 150;
+export const TAC_GRAVITY_MS2 = 9.81;
+/** Consistent global wind drift vector (m/s) applied to smoke, embers, dust, and airborne debris. */
+export const TAC_GLOBAL_WIND_XZ: { readonly x: number; readonly z: number } = { x: 1.35, z: 0.55 };
+
+/**
+ * Deterministic fixed-substep ballistic integrator with gravity (9.81 m/s²),
+ * quadratic aerodynamic drag (-k * |v_rel| * v_rel), and gentle global wind drift.
+ */
+export function integrateQuadraticDrag(
+  pos0: Vec3,
+  vel0: Vec3,
+  ageSec: number,
+  kDrag: number,
+  gravity = TAC_GRAVITY_MS2,
+  windXZ: { readonly x: number; readonly z: number } = TAC_GLOBAL_WIND_XZ,
+): { pos: Vec3; vel: Vec3 } {
+  let x = pos0.x;
+  let y = pos0.y;
+  let z = pos0.z;
+  let vx = vel0.x;
+  let vy = vel0.y;
+  let vz = vel0.z;
+  if (ageSec <= 0 || !Number.isFinite(ageSec)) {
+    return { pos: { x, y, z }, vel: { x: vx, y: vy, z: vz } };
+  }
+  const fixedDt = 0.04;
+  let rem = Math.min(ageSec, 20);
+  while (rem > 1e-6) {
+    const dt = rem > fixedDt ? fixedDt : rem;
+    const rvx = vx - windXZ.x;
+    const rvy = vy;
+    const rvz = vz - windXZ.z;
+    const speedRel = Math.hypot(rvx, rvy, rvz);
+    const dragFactor = kDrag * speedRel;
+    const ax = -dragFactor * rvx;
+    const ay = -gravity - dragFactor * rvy;
+    const az = -dragFactor * rvz;
+    vx += ax * dt;
+    vy += ay * dt;
+    vz += az * dt;
+    x += vx * dt;
+    y += vy * dt;
+    z += vz * dt;
+    rem -= dt;
+  }
+  return { pos: { x, y, z }, vel: { x: vx, y: vy, z: vz } };
+}
+
+/** Shared falling wreck trajectory helper (quadratic air drag + gravity + global wind). */
+export function evalAirCrashAtDt(
+  destroyPos: Vec3,
+  driftVx: number,
+  driftVz: number,
+  dtRaw: number,
+): Vec3 {
+  return integrateQuadraticDrag(
+    destroyPos,
+    { x: driftVx, y: 0, z: driftVz },
+    dtRaw,
+    0.022,
+    TAC_GRAVITY_MS2,
+    TAC_GLOBAL_WIND_XZ,
+  ).pos;
+}
+
+/**
+ * Radial explosion falloff push (`1 / d²` clamped) evaluated deterministically for any point.
+ */
+export function computeBlastImpulse(
+  pos: Vec3,
+  t: number,
+  sources: ReadonlyArray<{ pos: Vec3; age: number; scale?: number; durationSec?: number }>,
+  strength = 42,
+  maxMag = 16,
+): Vec3 {
+  let ox = 0;
+  let oy = 0;
+  let oz = 0;
+  for (let i = 0; i < sources.length; i++) {
+    const s = sources[i];
+    const maxAge = s.durationSec ?? 3.5;
+    if (s.age < 0 || s.age > maxAge) continue;
+    const dx = pos.x - s.pos.x;
+    const dy = pos.y - s.pos.y;
+    const dz = pos.z - s.pos.z;
+    const dist = Math.hypot(dx, dy, dz);
+    if (dist < 1e-3 || dist > 65) continue;
+    const dClamped = Math.max(2.0, dist);
+    const falloff = Math.min(maxMag, (strength * (s.scale ?? 1)) / (dClamped * dClamped));
+    const fade = Math.max(0, 1 - s.age / maxAge);
+    const amp = falloff * fade * fade;
+    ox += (dx / dist) * amp;
+    oy += Math.max(0, dy / dist) * amp * 0.35;
+    oz += (dz / dist) * amp;
+  }
+  return { x: ox, y: oy, z: oz };
+}
+
 export interface EvaluatedTacDebris {
   id: string;
   unitId: string;
-  part: 'wing' | 'tail';
+  part: 'wing' | 'tail' | 'chunk';
   pos: Vec3;
   rot: Vec3;
   age: number;
   grounded: boolean;
+  scale?: number;
 }
 
 export interface EvaluatedTacMuzzleShockRing {
@@ -346,7 +513,7 @@ export interface EvaluatedTacSplash {
 }
 
 export const TAC_MAJOR_SHOCKWAVE_DUR_SEC = 0.45;
-export const TAC_MAJOR_HITSTOP_SEC = 0.06;
+export const TAC_MAJOR_HITSTOP_SEC = 0.067; // 2 frames at 30fps
 export const TAC_CONTRAIL_FADE_SEC = 0.9;
 
 export interface EvaluatedTacShockwave {
@@ -405,6 +572,40 @@ export interface EvaluatedTacLensSmear {
   dripProgress: number;
 }
 
+export interface EvaluatedTacVoxMap {
+  id: string;
+  spec: VoxMapSpec;
+  age: number;
+  dur: number;
+  opacity: number;
+}
+
+export interface EvaluatedTacFilter {
+  id: string;
+  mode: Exclude<TacFilterMode, 'NONE'>;
+  age: number;
+  dur: number | null;
+}
+
+export interface EvaluatedTacXray {
+  id: string;
+  actorId: string;
+  age: number;
+  dur: number;
+  slow: number;
+}
+
+export interface EvaluatedTacHudStat {
+  id: string;
+  label: string;
+  fromValue: number;
+  toValue: number;
+  displayValue: number;
+  prefix: string;
+  suffix: string;
+  progress: number;
+}
+
 export interface EvaluatedTacCallout {
   id: string;
   text: string;
@@ -413,6 +614,7 @@ export interface EvaluatedTacCallout {
   age: number;
   dur: number;
   opacity: number;
+  size: TacCalloutSize;
 }
 
 export interface EvaluatedTacCamera {
@@ -450,6 +652,11 @@ export interface EvaluatedTacFrame {
   splashes: EvaluatedTacSplash[];
   activeRadar: EvaluatedTacRadar | null;
   activeLensSmear: EvaluatedTacLensSmear | null;
+  activeVoxMap: EvaluatedTacVoxMap | null;
+  activeFilter: EvaluatedTacFilter | null;
+  activeXray: EvaluatedTacXray | null;
+  activeHudStat: EvaluatedTacHudStat | null;
+  timeScale: number;
   activeCallouts: EvaluatedTacCallout[];
   activeLocks: EvaluatedTacLockOn[];
   camera: EvaluatedTacCamera;
@@ -615,6 +822,76 @@ SPAWN T2 | sherman_tank | 8.2,0,-0.6 | red | W
   },
 ];
 
+export const TAC_PLAYBOOK_TEMPLATES: ReadonlyArray<TacHeroPreset> = [
+  {
+    id: 'sky_slam_26s',
+    label: 'Sky-Slam 26s',
+    script: `SCENE sky_slam_26s | DURATION 26 | MOOD golden_dusk | TERRAIN desert_dunes
+
+SPAWN SAT | orbital_kinetic_rod_sat | 0,26,0 | blue | E
+SPAWN T1 | t90_tank | 6,0,0 | red | W
+SPAWN S1 | s400_tel | -10,0,2.5 | blue | E | at=4.0
+SPAWN J1 | f16 | -16,9,-4 | blue | E | at=8.0
+
+@0.0 CAM ORBIT_360 | SAT | fov=44 | speed=24
+@1.2 CALLOUT ORBITAL LOCK | unit=SAT | dur=2.6 | size=md
+@2.2 LOCK T1 | dur=2.8
+@4.0 S1 DROP_IN | height=38 | dur=0.6
+@4.4 CAM WIDE_LOW | S1->T1 | fov=46
+@5.0 CALLOUT AIR DEFENSE ONLINE | unit=S1 | dur=2.4 | size=md
+@7.2 FILTER FLIR_WHITE | dur=3.5
+@8.0 J1 FLY_TO 10,8,2 | speed=10
+@8.4 CAM CHASE | J1->T1 | fov=52
+@10.8 FILTER NONE
+@11.4 SAT FIRE T1 | weapon=kinetic_rod | speed=16 | damage=120
+@11.6 CAM MISSILE_CAM | SAT | fov=50
+@12.5 XRAY T1 | dur=0.9 | slow=0.25
+@14.2 CAM IMPACT_SHAKE | SAT->T1 | fov=38
+@16.0 CALLOUT KINETIC IMPACT | unit=T1 | dur=2.8 | size=lg
+@18.5 CAM MAP_ZOOM | T1 | height=140
+@21.5 OVERLAY VOX_MAP | origin=SAT | dest=T1 | title=ORBITAL DROP | dur=4.0
+`,
+  },
+  {
+    id: 'calm_base_builder_50s',
+    label: 'Calm Base-Builder 50s',
+    script: `SCENE calm_base_builder_50s | DURATION 50 | MOOD daylight_desert | TERRAIN runway_tarmac
+
+SPAWN HAS1 | hardened_aircraft_shelter | -6,0,-4 | blue | E
+SPAWN TWR | watchtower_steel | 8,0,-6 | blue | W | at=5.0
+SPAWN RAD | satcom_radome_cluster | -9,0,6 | blue | E | at=12.0
+SPAWN T1 | t90_tank | -12,0,0 | blue | E | at=19.0
+SPAWN S1 | s400_tel | 9,0,5 | blue | W | at=26.0
+SPAWN J1 | f16 | -24,6.5,0 | blue | E | at=34.0
+SPAWN TGT | sherman_tank | 16,0,-1 | red | W | at=36.0
+
+@0.0 CAM ORBIT_360 | HAS1 | fov=44 | speed=16
+@2.0 CALLOUT SECTOR ALPHA | unit=HAS1 | dur=3.5 | size=md
+@5.0 TWR DROP_IN | height=32 | dur=0.6
+@6.5 CALLOUT OVERWATCH TOWER | unit=TWR | dur=3.2 | size=md
+@10.0 CAM WIDE_LOW | HAS1->TWR | fov=46
+@12.0 RAD DROP_IN | height=28 | dur=0.6
+@14.0 CALLOUT SATCOM UPLINK | unit=RAD | dur=3.4 | size=md
+@18.0 CAM TOPDOWN | HAS1->RAD | fov=44
+@19.0 T1 DROP_IN | height=30 | dur=0.6
+@21.0 T1 MOVE -2,0,0.8 | speed=2.8
+@26.0 S1 DROP_IN | height=36 | dur=0.6
+@27.5 CAM OVER_SHOULDER | S1->HAS1 | fov=42
+@29.0 CALLOUT PERIMETER ARMED | unit=S1 | dur=3.0 | size=md
+@33.0 FILTER NVG | dur=4.5
+@34.0 J1 FLY_TO 14,5.5,2 | speed=9
+@36.0 LOCK TGT | dur=2.6
+@37.6 FILTER NONE
+@38.2 S1 FIRE TGT | weapon=sam | speed=14 | damage=110
+@38.4 CAM MISSILE_CAM | S1 | fov=50
+@39.4 XRAY TGT | dur=0.8 | slow=0.25
+@41.5 CAM IMPACT_SHAKE | S1->TGT | fov=38
+@43.0 OVERLAY VOX_MAP | origin=HAS1 | dest=TGT | title=BASE DEFENSE | dur=5.5
+@44.0 CAM MAP_ZOOM | HAS1 | height=160
+`,
+  },
+];
+
 export const DEFAULT_TAC_PRESET_ID = 's400_intercept';
 
 export const STARTER_TAC_SCRIPT =
@@ -632,6 +909,7 @@ const VALID_TERRAINS: ReadonlySet<TacTerrain> = new Set([
   'runway_tarmac',
   'muddy_plains',
   'orbital_earth',
+  'beach_coast',
 ]);
 
 const VALID_CAM_PRESETS: ReadonlySet<TacCameraPreset> = new Set([
@@ -643,6 +921,9 @@ const VALID_CAM_PRESETS: ReadonlySet<TacCameraPreset> = new Set([
   'FLYBY',
   'TOPDOWN',
   'FLIR',
+  'ORBIT_360',
+  'MISSILE_CAM',
+  'MAP_ZOOM',
 ]);
 
 function stripInlineComment(line: string): string {
@@ -710,6 +991,14 @@ function parseRollToken(token: string): number | null {
 function parseTerrainToken(token: string): TacTerrain | null {
   const norm = token.trim().toLowerCase().replace(/[\s-]+/g, '_') as TacTerrain;
   if (VALID_TERRAINS.has(norm)) return norm;
+  if (
+    norm.includes('beach') ||
+    norm.includes('coast') ||
+    (norm.includes('ocean') && norm.includes('desert')) ||
+    (norm.includes('sea') && norm.includes('sand'))
+  ) {
+    return 'beach_coast';
+  }
   if (norm.includes('desert') || norm.includes('dune') || norm.includes('sand')) return 'desert_dunes';
   if (norm.includes('snow') || norm.includes('arctic')) return 'snow_ridges';
   if (norm.includes('tarmac') || norm.includes('runway')) return 'runway_tarmac';
@@ -801,8 +1090,65 @@ export function isPortaPottyAssetName(asset: string): boolean {
   );
 }
 
+export type TacReloadWeaponClass = 'rifle' | 'ciws' | 'tank_cannon' | 'artillery' | 'sam';
+
+export const TAC_WEAPON_RELOAD_COOLDOWN_SEC: Readonly<Record<TacReloadWeaponClass, number>> = {
+  rifle: 0.12,
+  ciws: 0.05,
+  tank_cannon: 4.0,
+  artillery: 5.0,
+  sam: 3.0,
+};
+
+export function classifyReloadWeaponClass(
+  weapon: string | undefined,
+  attackerAsset: string,
+): TacReloadWeaponClass | null {
+  const w = (weapon ?? '').toLowerCase();
+  const a = (attackerAsset ?? '').toLowerCase();
+  if (w.includes('ciws') || w.includes('phalanx') || w.includes('vulcan') || w.includes('gatling') || a.includes('ciws') || a.includes('phalanx')) {
+    return 'ciws';
+  }
+  if (w.includes('rifle') || w.includes('mg') || w.includes('tracer') || a.includes('soldier') || a.includes('rifleman') || a.includes('infantry') || a.includes('terrorist') || a.includes('counter_terrorist')) {
+    return 'rifle';
+  }
+  if (w.includes('artillery') || w.includes('howitzer') || w.includes('mortar') || a.includes('artillery') || a.includes('howitzer') || a.includes('mortar') || a.includes('flak')) {
+    return 'artillery';
+  }
+  if (w.includes('sam') || a.includes('s400') || a.includes('s-400') || a.includes('patriot') || a.includes('himars')) {
+    return 'sam';
+  }
+  if (w.includes('apfsds') || w.includes('tank') || w.includes('120mm') || w.includes('125mm') || a.includes('t90') || a.includes('t-90') || a.includes('abrams') || a.includes('leopard') || a.includes('sherman') || a.includes('tank')) {
+    return 'tank_cannon';
+  }
+  return null;
+}
+
+export function isAirDroppedBombWeapon(weapon: string | undefined, attackerAsset: string): boolean {
+  if (!isAirborneAssetName(attackerAsset)) return false;
+  const w = (weapon ?? '').toLowerCase();
+  return (
+    w.includes('bomb') ||
+    w.includes('mk82') ||
+    w.includes('gbu') ||
+    w.includes('jdam') ||
+    w.includes('ordnance') ||
+    w.includes('cluster')
+  );
+}
+
 export function classifyTacWeaponKind(weapon: string, attackerAsset: string): TacWeaponKind {
   const w = weapon.toLowerCase();
+  const a = attackerAsset.toLowerCase();
+  if (
+    a.includes('orbital_kinetic_rod_sat') ||
+    a.includes('kinetic_rod') ||
+    w.includes('kinetic_rod') ||
+    w.includes('orbital_rod') ||
+    w === 'rod'
+  ) {
+    return 'kinetic_rod';
+  }
   if (
     isPortaPottyAssetName(attackerAsset) ||
     w.includes('geyser') ||
@@ -942,14 +1288,20 @@ function computeWeaponArcHeight(weapon: string | undefined, attackerAsset: strin
   if (isPortaPottyAssetName(a) || w.includes('geyser') || w.includes('sludge') || w.includes('sewage')) {
     return Math.min(7.5, 4.2 + dist * 0.22);
   }
+  if (a.includes('orbital_kinetic_rod') || w.includes('rod') || w.includes('kinetic')) {
+    return 0;
+  }
+  if (w.includes('howitzer') || w.includes('mortar') || w.includes('artillery')) {
+    return Math.min(28, 2.2 + dist * 0.16);
+  }
   if (w.includes('sam') || a.includes('s400')) {
-    return Math.min(3.8, 1.4 + dist * 0.14);
+    return Math.min(22, 2.4 + dist * 0.14);
   }
-  if (w.includes('missile') || w.includes('howitzer') || w.includes('mortar')) {
-    return Math.min(2.6, 0.7 + dist * 0.1);
+  if (w.includes('missile') || w.includes('rocket')) {
+    return Math.min(14, 1.4 + dist * 0.09);
   }
-  if (w.includes('bomb')) return 0.9;
-  return Math.min(0.45, dist * 0.025);
+  if (w.includes('bomb')) return Math.min(18, 2.5 + dist * 0.08);
+  return Math.min(6.5, 0.45 + dist * 0.045);
 }
 
 function resolveLeftGunMountLocal(caliber?: string): Vec3 {
@@ -983,11 +1335,25 @@ function parseKeyValTokens(
   muzzleSlot?: string;
   rollRad?: number;
   recoil?: number;
+  reloadSec?: number;
   fov?: number;
   title?: string;
   blips?: string[];
   unit?: string;
   dur?: number;
+  size?: TacCalloutSize;
+  height?: number;
+  at?: number;
+  count?: number;
+  area?: number;
+  avoid?: number;
+  spread?: number;
+  seed?: number;
+  center?: Vec3;
+  team?: TacTeam;
+  origin?: string;
+  dest?: string;
+  slow?: number;
 } {
   const out: {
     speed?: number;
@@ -1003,6 +1369,20 @@ function parseKeyValTokens(
     blips?: string[];
     unit?: string;
     dur?: number;
+    size?: TacCalloutSize;
+    height?: number;
+    at?: number;
+    count?: number;
+    area?: number;
+    avoid?: number;
+    spread?: number;
+    seed?: number;
+    center?: Vec3;
+    team?: TacTeam;
+    origin?: string;
+    dest?: string;
+    slow?: number;
+    reloadSec?: number;
   } = {};
 
   for (const seg of segments) {
@@ -1072,6 +1452,58 @@ function parseKeyValTokens(
         const n = Number(val);
         if (Number.isFinite(n) && n > 0) out.dur = n;
         else warnings.push({ line, severity: 'warning', message: `Invalid dur="${val}"`, raw });
+      } else if (key === 'reload' || key === 'cooldown') {
+        const n = Number(val);
+        if (Number.isFinite(n) && n >= 0) out.reloadSec = n;
+        else warnings.push({ line, severity: 'warning', message: `Invalid ${key}="${val}"`, raw });
+      } else if (key === 'size') {
+        const sv = val.toLowerCase();
+        if (sv === 'sm' || sv === 'md' || sv === 'lg') out.size = sv;
+        else warnings.push({ line, severity: 'warning', message: `Invalid size="${val}" (use sm|md|lg)`, raw });
+      } else if (key === 'height') {
+        const n = Number(val);
+        if (Number.isFinite(n) && n >= 0) out.height = n;
+        else warnings.push({ line, severity: 'warning', message: `Invalid height="${val}"`, raw });
+      } else if (key === 'at') {
+        const n = Number(val);
+        if (Number.isFinite(n) && n >= 0) out.at = n;
+        else warnings.push({ line, severity: 'warning', message: `Invalid at="${val}"`, raw });
+      } else if (key === 'count') {
+        const n = Number(val);
+        if (Number.isFinite(n) && n >= 1) out.count = Math.min(120, Math.round(n));
+        else warnings.push({ line, severity: 'warning', message: `Invalid count="${val}"`, raw });
+      } else if (key === 'area') {
+        const n = Number(val);
+        if (Number.isFinite(n) && n > 0) out.area = n;
+        else warnings.push({ line, severity: 'warning', message: `Invalid area="${val}"`, raw });
+      } else if (key === 'avoid') {
+        const n = Number(val);
+        if (Number.isFinite(n) && n >= 0) out.avoid = n;
+        else warnings.push({ line, severity: 'warning', message: `Invalid avoid="${val}"`, raw });
+      } else if (key === 'spread') {
+        const n = Number(val);
+        if (Number.isFinite(n) && n >= 0) out.spread = n;
+        else warnings.push({ line, severity: 'warning', message: `Invalid spread="${val}"`, raw });
+      } else if (key === 'seed') {
+        const n = Number(val);
+        if (Number.isFinite(n)) out.seed = Math.round(n);
+        else warnings.push({ line, severity: 'warning', message: `Invalid seed="${val}"`, raw });
+      } else if (key === 'center') {
+        const vec = parseVec3Token(val);
+        if (vec) out.center = vec;
+        else warnings.push({ line, severity: 'warning', message: `Invalid center="${val}"`, raw });
+      } else if (key === 'team') {
+        const tv = val.toLowerCase();
+        if (tv === 'blue' || tv === 'red' || tv === 'prop') out.team = tv;
+        else warnings.push({ line, severity: 'warning', message: `Invalid team="${val}"`, raw });
+      } else if (key === 'origin' || key === 'from') {
+        out.origin = val;
+      } else if (key === 'dest' || key === 'to') {
+        out.dest = val;
+      } else if (key === 'slow') {
+        const n = Number(val);
+        if (Number.isFinite(n) && n > 0) out.slow = Math.max(0.05, Math.min(2, n));
+        else warnings.push({ line, severity: 'warning', message: `Invalid slow="${val}"`, raw });
       } else {
         warnings.push({ line, severity: 'warning', message: `Unknown key "${key}"`, raw });
       }
@@ -1094,12 +1526,31 @@ interface PosSegment {
   rollHint?: number;
 }
 
+interface DropInInterval {
+  tStart: number;
+  dur: number;
+  height: number;
+  landX: number;
+  landZ: number;
+}
+
+function seededUnitRand(seed: number): () => number {
+  let s = (seed | 0) || 1;
+  return () => {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 function sampleUnitPositionFromSegments(
   spawn: TacSpawnDef,
   segments: PosSegment[],
   evadeIntervals: Array<{ tStart: number; fx: string }>,
   terrain: TacTerrain,
   t: number,
+  dropIntervals: DropInInterval[] = [],
 ): Vec3 {
   let x = spawn.pos.x;
   let y = spawn.pos.y;
@@ -1121,6 +1572,31 @@ function sampleUnitPositionFromSegments(
       y = seg.from.y + (seg.to.y - seg.from.y) * u;
       z = seg.from.z + (seg.to.z - seg.from.z) * u;
       break;
+    }
+  }
+
+  // Gravity-curved DROP_IN slam landing strictly flush on terrain ground
+  for (let i = 0; i < dropIntervals.length; i++) {
+    const d = dropIntervals[i];
+    const landY = sampleGroundHeight(terrain, d.landX, d.landZ);
+    if (t < d.tStart) {
+      x = d.landX;
+      z = d.landZ;
+      y = landY + d.height;
+      airborne = true;
+      break;
+    } else if (t < d.tStart + d.dur) {
+      const u = Math.max(0, Math.min(1, (t - d.tStart) / Math.max(0.05, d.dur)));
+      x = d.landX;
+      z = d.landZ;
+      y = landY + d.height * (1 - u * u);
+      airborne = true;
+      break;
+    } else {
+      x = d.landX;
+      z = d.landZ;
+      y = landY;
+      airborne = false;
     }
   }
 
@@ -1162,6 +1638,12 @@ function defaultCamFov(preset: TacCameraPreset): number {
       return 42;
     case 'FLIR':
       return 30;
+    case 'ORBIT_360':
+      return 44;
+    case 'MISSILE_CAM':
+      return 52;
+    case 'MAP_ZOOM':
+      return 40;
   }
 }
 
@@ -1186,6 +1668,9 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
   const overlays: TacOverlayCue[] = [];
   const callouts: TacCalloutCue[] = [];
   const locks: TacLockCue[] = [];
+  const filters: TacFilterCue[] = [];
+  const xrays: TacXrayCue[] = [];
+  const hudStats: TacHudStatCue[] = [];
 
   const lines = source.split(/\r?\n/);
   let seqCounter = 0;
@@ -1288,7 +1773,9 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
           raw,
         });
       }
-      const dirTok = parts[4]?.trim() || (team === 'red' ? 'W' : 'E');
+      const rawDirTok = parts[4]?.trim() ?? '';
+      const dirIsOpt = rawDirTok.includes('=');
+      const dirTok = (!dirIsOpt && rawDirTok) ? rawDirTok : (team === 'red' ? 'W' : 'E');
       const yawRad = parseDirectionToken(dirTok);
       if (yawRad === null) {
         errors.push({
@@ -1299,6 +1786,10 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
         });
         continue;
       }
+      const spawnOptSegs = parts.slice(dirIsOpt ? 4 : 5).filter(Boolean);
+      const spawnOpts = spawnOptSegs.length > 0
+        ? parseKeyValTokens(spawnOptSegs, lineNo, raw, warnings)
+        : {};
 
       if (spawnMap[id]) {
         warnings.push({ line: lineNo, severity: 'warning', message: `Duplicate SPAWN id "${id}" overwrites previous`, raw });
@@ -1312,11 +1803,67 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
         maxHp: defaultAssetMaxHp(asset, team),
         radius: defaultAssetRadius(asset),
         line: lineNo,
+        spawnAt: spawnOpts.at,
       };
       const existingIdx = spawns.findIndex((s) => s.id === id);
       if (existingIdx >= 0) spawns[existingIdx] = def;
       else spawns.push(def);
       spawnMap[id] = def;
+      continue;
+    }
+
+    // 2b) SCATTER / FOREST helper: SCATTER <asset> | count=<n> | area=<radius> | avoid=<radius>
+    if (/^(SCATTER|FOREST)\b/i.test(head)) {
+      const headTokens = head.split(/\s+/).filter(Boolean);
+      const isForest = headTokens[0].toUpperCase() === 'FOREST';
+      const asset = headTokens.slice(1).join(' ').trim() || (isForest ? 'dead_tree_ww1' : 'rocks_stylized_pack');
+      const opts = parseKeyValTokens(parts.slice(1).filter(Boolean), lineNo, raw, warnings);
+      const count = opts.count ?? (isForest ? 20 : 16);
+      const area = Math.max(4, opts.area ?? 28);
+      const avoid = Math.min(area - 1, Math.max(0, opts.avoid ?? 7));
+      const center = opts.center ?? { x: 0, y: 0, z: 0 };
+      const team: TacTeam = opts.team ?? 'prop';
+      const rng = seededUnitRand((opts.seed ?? 0) + lineNo * 997 + count * 31);
+
+      let placed = 0;
+      const maxAttempts = count * 14;
+      const existingNonProps = spawns.filter((s) => s.team !== 'prop');
+      const minClear = Math.max(2.6, Math.min(avoid * 0.55, 5.0));
+
+      for (let a = 0; a < maxAttempts && placed < count; a++) {
+        const ang = rng() * Math.PI * 2;
+        const uR = Math.sqrt(rng());
+        const r = avoid + uR * (area - avoid);
+        const px = center.x + Math.cos(ang) * r;
+        const pz = center.z + Math.sin(ang) * r;
+
+        const hitsUnit = existingNonProps.some(
+          (s) => Math.hypot(s.pos.x - px, s.pos.z - pz) < Math.max(avoid, minClear),
+        );
+        if (hitsUnit) continue;
+
+        const hitsOther = spawns.some(
+          (s) => s.team === 'prop' && Math.hypot(s.pos.x - px, s.pos.z - pz) < 2.1,
+        );
+        if (hitsOther) continue;
+
+        const sid = `${isForest ? 'for' : 'scat'}_${lineNo}_${placed}`;
+        const py = sampleGroundHeight(terrain, px, pz);
+        const def: TacSpawnDef = {
+          id: sid,
+          asset,
+          pos: { x: px, y: py, z: pz },
+          team,
+          yawRad: rng() * Math.PI * 2,
+          maxHp: defaultAssetMaxHp(asset, team),
+          radius: defaultAssetRadius(asset),
+          line: lineNo,
+          spawnAt: opts.at,
+        };
+        spawns.push(def);
+        spawnMap[sid] = def;
+        placed++;
+      }
       continue;
     }
 
@@ -1350,7 +1897,7 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
           errors.push({
             line: lineNo,
             severity: 'error',
-            message: `Unknown CAM preset "${headTokens[2] ?? ''}" (expected WIDE_LOW|OVER_SHOULDER|MUZZLE_CU|CHASE|IMPACT_SHAKE|FLYBY|TOPDOWN|FLIR)`,
+            message: `Unknown CAM preset "${headTokens[2] ?? ''}" (expected WIDE_LOW|OVER_SHOULDER|MUZZLE_CU|CHASE|IMPACT_SHAKE|FLYBY|TOPDOWN|FLIR|ORBIT_360|MISSILE_CAM|MAP_ZOOM)`,
             raw,
           });
           continue;
@@ -1389,37 +1936,55 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
           secondaryId,
           fov: opts.fov ?? defaultCamFov(preset),
           gun: normalizeGunCaliber(opts.gun),
+          speed: opts.speed,
+          height: opts.height,
         });
         continue;
       }
 
-      // 3a-ii) @<t> OVERLAY RADAR | ... OR @<t> OVERLAY LENS_SMEAR | dur=<sec>
+      // 3a-ii) @<t> OVERLAY RADAR | ... OR LENS_SMEAR OR VOX_MAP
       if (actorOrCam.toUpperCase() === 'OVERLAY') {
         const ovKind = (headTokens[2] ?? '').trim().toUpperCase();
-        if (ovKind !== 'RADAR' && ovKind !== 'LENS_SMEAR') {
+        if (ovKind !== 'RADAR' && ovKind !== 'LENS_SMEAR' && ovKind !== 'VOX_MAP') {
           errors.push({
             line: lineNo,
             severity: 'error',
-            message: `Unknown OVERLAY kind "${headTokens[2] ?? ''}" (expected RADAR|LENS_SMEAR)`,
+            message: `Unknown OVERLAY kind "${headTokens[2] ?? ''}" (expected RADAR|LENS_SMEAR|VOX_MAP)`,
             raw,
           });
           continue;
         }
         const opts = parseKeyValTokens(parts.slice(1).filter(Boolean), lineNo, raw, warnings);
-        overlays.push({
-          id: `ov_${seqCounter}`,
-          seq: seqCounter++,
-          line: lineNo,
-          t: tVal,
-          kind: ovKind,
-          title: opts.title ?? (ovKind === 'RADAR' ? 'GMTI RADAR' : 'LENS SMEAR'),
-          blips: opts.blips ?? [],
-          dur: opts.dur ?? (ovKind === 'RADAR' ? 4.5 : 3.4),
-        });
+        if (ovKind === 'VOX_MAP') {
+          const baseSpec = buildDefaultVoxMapSpec(opts.origin ?? 'India', opts.dest ?? 'Pakistan');
+          if (opts.title) baseSpec.title = opts.title;
+          overlays.push({
+            id: `ov_${seqCounter}`,
+            seq: seqCounter++,
+            line: lineNo,
+            t: tVal,
+            kind: 'VOX_MAP',
+            title: opts.title ?? baseSpec.title ?? 'STRATEGIC MAP',
+            blips: [],
+            dur: opts.dur ?? 5.0,
+            voxMapSpec: baseSpec,
+          });
+        } else {
+          overlays.push({
+            id: `ov_${seqCounter}`,
+            seq: seqCounter++,
+            line: lineNo,
+            t: tVal,
+            kind: ovKind,
+            title: opts.title ?? (ovKind === 'RADAR' ? 'GMTI RADAR' : 'LENS SMEAR'),
+            blips: opts.blips ?? [],
+            dur: opts.dur ?? (ovKind === 'RADAR' ? 4.5 : 3.4),
+          });
+        }
         continue;
       }
 
-      // 3a-ii-b) Shorthand @<t> LENS_SMEAR | dur=<sec>
+      // 3a-ii-b) Shorthand @<t> LENS_SMEAR | dur=<sec> or @<t> VOX_MAP | origin=... | dest=...
       if (actorOrCam.toUpperCase() === 'LENS_SMEAR') {
         const opts = parseKeyValTokens(parts.slice(1).filter(Boolean), lineNo, raw, warnings);
         overlays.push({
@@ -1431,6 +1996,23 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
           title: 'LENS SMEAR',
           blips: [],
           dur: opts.dur ?? 3.4,
+        });
+        continue;
+      }
+      if (actorOrCam.toUpperCase() === 'VOX_MAP') {
+        const opts = parseKeyValTokens(parts.slice(1).filter(Boolean), lineNo, raw, warnings);
+        const baseSpec = buildDefaultVoxMapSpec(opts.origin ?? 'India', opts.dest ?? 'Pakistan');
+        if (opts.title) baseSpec.title = opts.title;
+        overlays.push({
+          id: `ov_${seqCounter}`,
+          seq: seqCounter++,
+          line: lineNo,
+          t: tVal,
+          kind: 'VOX_MAP',
+          title: opts.title ?? baseSpec.title ?? 'STRATEGIC MAP',
+          blips: [],
+          dur: opts.dur ?? 5.0,
+          voxMapSpec: baseSpec,
         });
         continue;
       }
@@ -1472,6 +2054,7 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
           text: text.toUpperCase(),
           unitId,
           dur: opts.dur ?? 3.0,
+          size: opts.size ?? 'md',
         });
         continue;
       }
@@ -1508,6 +2091,112 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
         continue;
       }
 
+      // 3a-v) @<t> FILTER <NVG|FLIR_WHITE|FLIR_BLACK|BODYCAM|NONE> | dur=<sec>
+      if (actorOrCam.toUpperCase() === 'FILTER') {
+        const modeRaw = (headTokens[2] ?? '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+        if (
+          modeRaw !== 'NVG' &&
+          modeRaw !== 'FLIR_WHITE' &&
+          modeRaw !== 'FLIR_BLACK' &&
+          modeRaw !== 'BODYCAM' &&
+          modeRaw !== 'NONE'
+        ) {
+          errors.push({
+            line: lineNo,
+            severity: 'error',
+            message: `Unknown FILTER mode "${headTokens[2] ?? ''}" (expected NVG|FLIR_WHITE|FLIR_BLACK|BODYCAM|NONE)`,
+            raw,
+          });
+          continue;
+        }
+        const opts = parseKeyValTokens(parts.slice(1).filter(Boolean), lineNo, raw, warnings);
+        filters.push({
+          id: `flt_${seqCounter}`,
+          seq: seqCounter++,
+          line: lineNo,
+          t: tVal,
+          mode: modeRaw as TacFilterMode,
+          dur: opts.dur,
+        });
+        continue;
+      }
+
+      // 3a-v-b) @<t> HUD_STAT <label> | value=<num> | prefix=$ | suffix=M (or clear)
+      if (actorOrCam.toUpperCase() === 'HUD_STAT') {
+        const label = headTokens.slice(2).join(' ').trim();
+        const isClear =
+          !label ||
+          label.toUpperCase() === 'CLEAR' ||
+          label.toUpperCase() === 'NONE';
+        let value = 0;
+        let prefix = '';
+        let suffix = '';
+        let tickDur = 0.85;
+        for (const seg of parts.slice(1)) {
+          const eq = seg.indexOf('=');
+          if (eq === -1) continue;
+          const k = seg.slice(0, eq).trim().toLowerCase();
+          const v = seg.slice(eq + 1).trim();
+          if (k === 'value' || k === 'val') {
+            const parsed = Number(v);
+            if (Number.isFinite(parsed)) value = parsed;
+          } else if (k === 'prefix') {
+            prefix = v;
+          } else if (k === 'suffix') {
+            suffix = v;
+          } else if (k === 'tick' || k === 'dur') {
+            const parsed = Number(v);
+            if (Number.isFinite(parsed) && parsed > 0) tickDur = parsed;
+          }
+        }
+        hudStats.push({
+          id: `hstat_${seqCounter}`,
+          seq: seqCounter++,
+          line: lineNo,
+          t: tVal,
+          label: isClear ? '' : label,
+          clear: isClear,
+          value,
+          prefix,
+          suffix,
+          tickDur,
+        });
+        continue;
+      }
+
+      // 3a-vi) @<t> XRAY <actorId> | dur=<sec> | slow=<scale>
+      if (actorOrCam.toUpperCase() === 'XRAY') {
+        const opts = parseKeyValTokens(parts.slice(1).filter(Boolean), lineNo, raw, warnings);
+        const actorId = (headTokens[2] ?? opts.unit ?? '').trim();
+        if (!actorId) {
+          errors.push({
+            line: lineNo,
+            severity: 'error',
+            message: 'XRAY missing actor id',
+            raw,
+          });
+          continue;
+        }
+        if (!spawnMap[actorId]) {
+          warnings.push({
+            line: lineNo,
+            severity: 'warning',
+            message: `XRAY target "${actorId}" is not spawned`,
+            raw,
+          });
+        }
+        xrays.push({
+          id: `xray_${seqCounter}`,
+          seq: seqCounter++,
+          line: lineNo,
+          t: tVal,
+          actorId,
+          dur: opts.dur ?? 0.8,
+          slow: opts.slow ?? 0.25,
+        });
+        continue;
+      }
+
       // 3b) @<t> <actor> <COMMAND> [arg] | opts...
       const actorId = actorOrCam;
       const cmdRaw = (headTokens[2] ?? '').trim().toUpperCase();
@@ -1540,6 +2229,9 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
         rollRad: opts.rollRad,
         recoil: opts.recoil,
         dur: opts.dur,
+        height: opts.height,
+        spread: opts.spread,
+        reloadSec: opts.reloadSec,
       };
 
       switch (cmdRaw) {
@@ -1652,6 +2344,27 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
           orders.push(baseOrder);
           break;
         }
+        case 'DROP_IN': {
+          baseOrder.kind = 'DROP_IN';
+          baseOrder.height = opts.height ?? 45;
+          baseOrder.dur = opts.dur ?? 0.6;
+          orders.push(baseOrder);
+          break;
+        }
+        case 'ASSEMBLE': {
+          baseOrder.kind = 'ASSEMBLE';
+          baseOrder.dur = opts.dur ?? 1.2;
+          baseOrder.spread = opts.spread;
+          orders.push(baseOrder);
+          break;
+        }
+        case 'EXPLODE_VIEW': {
+          baseOrder.kind = 'EXPLODE_VIEW';
+          baseOrder.dur = opts.dur ?? 1.2;
+          baseOrder.spread = opts.spread;
+          orders.push(baseOrder);
+          break;
+        }
         default:
           errors.push({
             line: lineNo,
@@ -1717,21 +2430,37 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
   // Build per-unit motion segments so exact positions & derived impacts are precomputed
   const posSegmentsByUnit = new Map<string, PosSegment[]>();
   const evadeByUnit = new Map<string, Array<{ tStart: number; fx: string }>>();
+  const dropByUnit = new Map<string, DropInInterval[]>();
   for (const sp of spawns) {
     posSegmentsByUnit.set(sp.id, []);
     evadeByUnit.set(sp.id, []);
+    dropByUnit.set(sp.id, []);
   }
 
   for (const ord of orders) {
     if (ord.kind === 'EVADE') {
       evadeByUnit.get(ord.actorId)?.push({ tStart: ord.t, fx: ord.fx ?? 'flare' });
     }
-    if (ord.kind === 'MOVE' || ord.kind === 'FLY_TO') {
+    if (ord.kind === 'DROP_IN') {
       const sp = spawnMap[ord.actorId];
       const segs = posSegmentsByUnit.get(ord.actorId)!;
       const evs = evadeByUnit.get(ord.actorId)!;
+      const drops = dropByUnit.get(ord.actorId)!;
+      const curPos = sampleUnitPositionFromSegments(sp, segs, evs, terrain, ord.t, drops);
+      drops.push({
+        tStart: ord.t,
+        dur: Math.max(0.05, ord.dur ?? 0.6),
+        height: Math.max(0, ord.height ?? 45),
+        landX: curPos.x,
+        landZ: curPos.z,
+      });
+    } else if (ord.kind === 'MOVE' || ord.kind === 'FLY_TO') {
+      const sp = spawnMap[ord.actorId];
+      const segs = posSegmentsByUnit.get(ord.actorId)!;
+      const evs = evadeByUnit.get(ord.actorId)!;
+      const drops = dropByUnit.get(ord.actorId)!;
       // Truncate any overlapping earlier move segment cleanly at ord.t
-      const curPos = sampleUnitPositionFromSegments(sp, segs, evs, terrain, ord.t);
+      const curPos = sampleUnitPositionFromSegments(sp, segs, evs, terrain, ord.t, drops);
       const prev = segs[segs.length - 1];
       if (prev && prev.tEnd > ord.t) {
         prev.tEnd = ord.t;
@@ -1759,9 +2488,10 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
       const sp = spawnMap[ord.actorId];
       const segs = posSegmentsByUnit.get(ord.actorId)!;
       const evs = evadeByUnit.get(ord.actorId)!;
+      const drops = dropByUnit.get(ord.actorId)!;
       const prev = segs[segs.length - 1];
       if (prev && prev.tEnd > ord.t) {
-        prev.to = sampleUnitPositionFromSegments(sp, segs, evs, terrain, ord.t);
+        prev.to = sampleUnitPositionFromSegments(sp, segs, evs, terrain, ord.t, drops);
         prev.tEnd = ord.t;
       }
     }
@@ -1776,6 +2506,7 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
       evadeByUnit.get(unitId) ?? [],
       terrain,
       t,
+      dropByUnit.get(unitId) ?? [],
     );
   };
 
@@ -1783,14 +2514,37 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
   const derivedImpacts: TacDerivedImpact[] = [];
   const damageEvents: TacDamageEvent[] = [];
 
+  // Track realistic reload cooldowns per attacker (can be explicitly overridden with reload=<sec>)
+  const lastFireByActor = new Map<string, number>();
+
   for (const ord of orders) {
     if (ord.kind === 'FIRE' && ord.targetId && spawnMap[ord.targetId]) {
       const att = spawnMap[ord.actorId];
       const tgt = spawnMap[ord.targetId];
-      const tFire = ord.t;
-      const attPos = getPosAt(att.id, tFire);
+      const weapon = ord.weapon ?? (att.asset.toLowerCase().includes('s400') ? 'sam' : 'shell');
+      const weaponKind = classifyTacWeaponKind(weapon, att.asset);
+      const reloadClass = classifyReloadWeaponClass(weapon, att.asset);
+      const cooldownSec =
+        ord.reloadSec !== undefined
+          ? Math.max(0, ord.reloadSec)
+          : reloadClass
+            ? TAC_WEAPON_RELOAD_COOLDOWN_SEC[reloadClass]
+            : 0;
+      const prevFire = lastFireByActor.get(att.id);
+      let tFire = ord.t;
+      if (prevFire !== undefined && cooldownSec > 0 && tFire < prevFire + cooldownSec - 1e-4) {
+        const clampedT = prevFire + cooldownSec;
+        warnings.push({
+          line: ord.line,
+          severity: 'warning',
+          message: `${att.id} ${reloadClass} reload cooldown (${cooldownSec.toFixed(2)}s): shifted FIRE from ${tFire.toFixed(2)}s to ${clampedT.toFixed(2)}s (add reload=0 to override).`,
+          raw: `FIRE ${tgt.id}`,
+        });
+        tFire = clampedT;
+      }
+      lastFireByActor.set(att.id, tFire);
 
-      // Attacker rotates toward target when firing
+      const attPos = getPosAt(att.id, tFire);
       const tgtPosInit = getPosAt(tgt.id, tFire);
       const dxInit = tgtPosInit.x - attPos.x;
       const dzInit = tgtPosInit.z - attPos.z;
@@ -1811,9 +2565,35 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
         z: attPos.z - muzzleLocal.x * sinY + muzzleLocal.z * cosY,
       };
 
+      // Guarantee orbital_kinetic_rod_sat ALWAYS drops from high orbital altitude (y >= 120m)
+      const isOrbitalRod =
+        weaponKind === 'kinetic_rod' ||
+        att.asset.toLowerCase().includes('orbital_kinetic_rod');
+      if (isOrbitalRod && launchPos.y < 120) {
+        launchPos.y = 120;
+      }
+
+      const isBombDrop = isAirDroppedBombWeapon(weapon, att.asset);
+      let launchVelXZ: { x: number; z: number } | undefined;
+      if (isBombDrop) {
+        const dtV = 0.05;
+        const pPrev = getPosAt(att.id, Math.max(0, tFire - dtV));
+        const pNext = getPosAt(att.id, Math.min(durationSec, tFire + dtV));
+        const span = Math.max(1e-3, Math.min(durationSec, tFire + dtV) - Math.max(0, tFire - dtV));
+        let avx = (pNext.x - pPrev.x) / span;
+        let avz = (pNext.z - pPrev.z) / span;
+        const hSpd = Math.hypot(avx, avz);
+        if (hSpd < 1.5) {
+          // Ensure aircraft bomb releases carry realistic forward inertia instead of dropping straight down
+          const fwdSpd = 12;
+          avx = Math.cos(fireYaw) * fwdSpd;
+          avz = -Math.sin(fireYaw) * fwdSpd;
+        }
+        launchVelXZ = { x: avx, z: avz };
+      }
+
       const speed = ord.speed ?? defaultWeaponSpeed(ord.weapon, att.asset);
       const damage = ord.damage ?? defaultWeaponDamage(ord.weapon, att.asset);
-      const weapon = ord.weapon ?? (att.asset.toLowerCase().includes('s400') ? 'sam' : 'shell');
       const recoil = ord.recoil ?? (weapon === 'mg' || weapon === 'tracer' ? 0.12 : 0.35);
 
       const aimHeight = isAirborneAssetName(tgt.asset) ? 0 : 0.85;
@@ -1826,7 +2606,9 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
         impactPos.z - launchPos.z,
       );
       for (let k = 0; k < 3; k++) {
-        tEst = tFire + distance / Math.max(0.1, speed);
+        tEst = isBombDrop && ord.speed === undefined
+          ? tFire + Math.sqrt((2 * Math.max(1.5, launchPos.y - impactPos.y)) / TAC_GRAVITY_MS2)
+          : tFire + distance / Math.max(0.1, speed);
         const p = getPosAt(tgt.id, tEst);
         impactPos = { x: p.x, y: p.y + aimHeight, z: p.z };
         distance = Math.hypot(
@@ -1836,10 +2618,11 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
         );
       }
 
-      const tImpact = tFire + distance / Math.max(0.1, speed);
+      const tImpact = isBombDrop && ord.speed === undefined
+        ? tFire + Math.sqrt((2 * Math.max(1.5, launchPos.y - impactPos.y)) / TAC_GRAVITY_MS2)
+        : tFire + distance / Math.max(0.1, speed);
       const arcHeight = computeWeaponArcHeight(weapon, att.asset, distance);
 
-      const weaponKind = classifyTacWeaponKind(weapon, att.asset);
       const coldLaunch = isColdLaunchWeapon(weapon, att.asset, weaponKind);
       const hitDir = normalizeVec3({
         x: impactPos.x - launchPos.x,
@@ -1865,6 +2648,7 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
         impactPos,
         arcHeight,
         recoil,
+        ...(isBombDrop ? { isBallisticDrop: true, launchVelXZ } : {}),
       };
       derivedImpacts.push(derived);
 
@@ -2000,35 +2784,129 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
       driftVx = Math.cos(destroyYawRad) * driftSpeed;
       driftVz = -Math.sin(destroyYawRad) * driftSpeed;
 
-      // Exact deterministic ballistic ground-intercept via bisection:
-      // y(dt) = destroyPos.y - 0.5 * 9.8 * dt * dt <= sampleGroundHeight(terrain, x(dt), z(dt))
-      const evalClearance = (dt: number): number => {
-        const cx = destroyPos.x + driftVx * dt;
-        const cz = destroyPos.z + driftVz * dt;
-        const cy = destroyPos.y - 0.5 * 9.8 * dt * dt;
-        return cy - sampleGroundHeight(terrain, cx, cz);
+      // Deterministic ballistic ground-intercept with quadratic air drag + gravity (9.81 m/s²) + wind drift
+      const solveGroundImpact = (vx: number, vz: number): { dt: number; gx: number; gy: number; gz: number } => {
+        const g0 = sampleGroundHeight(terrain, destroyPos.x, destroyPos.z);
+        if (destroyPos.y <= g0) {
+          return { dt: 0, gx: destroyPos.x, gy: g0, gz: destroyPos.z };
+        }
+        const stepDt = 0.04;
+        const kDrag = 0.022;
+        let cx = destroyPos.x;
+        let cy = destroyPos.y;
+        let cz = destroyPos.z;
+        let cvx = vx;
+        let cvy = 0;
+        let cvz = vz;
+        let prevT = 0;
+        let prevX = cx;
+        let prevZ = cz;
+        let prevClear = cy - g0;
+        let tSim = 0;
+        while (tSim < 20) {
+          const rvx = cvx - TAC_GLOBAL_WIND_XZ.x;
+          const rvy = cvy;
+          const rvz = cvz - TAC_GLOBAL_WIND_XZ.z;
+          const spd = Math.hypot(rvx, rvy, rvz);
+          const drag = kDrag * spd;
+          cvx += -drag * rvx * stepDt;
+          cvy += (-TAC_GRAVITY_MS2 - drag * rvy) * stepDt;
+          cvz += -drag * rvz * stepDt;
+          cx += cvx * stepDt;
+          cy += cvy * stepDt;
+          cz += cvz * stepDt;
+          tSim += stepDt;
+          const gH = sampleGroundHeight(terrain, cx, cz);
+          const clear = cy - gH;
+          if (clear <= 0) {
+            const denom = Math.max(1e-5, prevClear - clear);
+            const frac = Math.max(0, Math.min(1, prevClear / denom));
+            const hitT = prevT + frac * stepDt;
+            const gx = prevX + (cx - prevX) * frac;
+            const gz = prevZ + (cz - prevZ) * frac;
+            const gy = sampleGroundHeight(terrain, gx, gz);
+            return { dt: hitT, gx, gy, gz };
+          }
+          prevT = tSim;
+          prevX = cx;
+          prevZ = cz;
+          prevClear = clear;
+        }
+        const gy = sampleGroundHeight(terrain, cx, cz);
+        return { dt: tSim, gx: cx, gy, gz: cz };
       };
 
-      if (evalClearance(0) <= 0) {
-        const gY = sampleGroundHeight(terrain, destroyPos.x, destroyPos.z);
-        crashGroundAt = destroyedAt;
-        crashGroundPos = { x: destroyPos.x, y: gY, z: destroyPos.z };
-      } else {
-        let lo = 0;
-        let hi = Math.sqrt((2 * Math.max(1, destroyPos.y + 8)) / 9.8);
-        while (evalClearance(hi) > 0 && hi < 20) hi *= 1.35;
-        for (let iter = 0; iter < 28; iter++) {
-          const mid = 0.5 * (lo + hi);
-          if (evalClearance(mid) > 0) lo = mid;
-          else hi = mid;
-        }
-        const dtImpact = hi;
-        const gx = destroyPos.x + driftVx * dtImpact;
-        const gz = destroyPos.z + driftVz * dtImpact;
-        const gy = sampleGroundHeight(terrain, gx, gz);
-        crashGroundAt = destroyedAt + dtImpact;
-        crashGroundPos = { x: gx, y: gy, z: gz };
+      let solved = solveGroundImpact(driftVx, driftVz);
+
+      // Keep falling wreck cleanly outside every grounded unit's bounding radius + 1.5m clearance
+      const wreckRadius = Math.max(2.4, sp.radius || 2.4);
+      const groundObstacles: Array<{ x: number; z: number; minClear: number }> = [];
+      for (const other of spawns) {
+        if (other.id === sp.id) continue;
+        if (isAirborneAssetName(other.asset)) continue;
+        const oPos = getPosAt(other.id, solved.dt > 0 ? destroyedAt + solved.dt : destroyedAt);
+        const oGroundY = sampleGroundHeight(terrain, oPos.x, oPos.z);
+        if (oPos.y - oGroundY > 2.2) continue;
+        const unitRadius = Math.max(1.8, other.radius || 1.8);
+        groundObstacles.push({
+          x: oPos.x,
+          z: oPos.z,
+          minClear: wreckRadius + unitRadius + 1.5,
+        });
       }
+
+      if (groundObstacles.length > 0 && solved.dt > 0.05) {
+        for (let pass = 0; pass < 6; pass++) {
+          let targetX = solved.gx;
+          let targetZ = solved.gz;
+          let deflected = false;
+
+          for (const obs of groundObstacles) {
+            // Check both landing footprint and low-altitude approach (last 45% of dive)
+            for (const frac of [0.55, 0.78, 1.0]) {
+              const sPos = evalAirCrashAtDt(destroyPos, driftVx, driftVz, solved.dt * frac);
+              const sx = sPos.x;
+              const sz = sPos.z;
+              const dx = sx - obs.x;
+              const dz = sz - obs.z;
+              const dist = Math.hypot(dx, dz);
+              if (dist < obs.minClear) {
+                let nx = dx;
+                let nz = dz;
+                if (dist < 1e-3) {
+                  // Dead-center collision: deflect perpendicular to incoming dive vector
+                  nx = -driftVz;
+                  nz = driftVx;
+                  const nl = Math.hypot(nx, nz);
+                  if (nl > 1e-3) {
+                    nx /= nl;
+                    nz /= nl;
+                  } else {
+                    nx = 1;
+                    nz = 0;
+                  }
+                } else {
+                  nx /= dist;
+                  nz /= dist;
+                }
+                const push = obs.minClear + 0.35 - dist;
+                targetX += nx * push;
+                targetZ += nz * push;
+                deflected = true;
+                break;
+              }
+            }
+          }
+
+          if (!deflected) break;
+          driftVx = (targetX - destroyPos.x) / Math.max(0.2, solved.dt);
+          driftVz = (targetZ - destroyPos.z) / Math.max(0.2, solved.dt);
+          solved = solveGroundImpact(driftVx, driftVz);
+        }
+      }
+
+      crashGroundAt = destroyedAt + solved.dt;
+      crashGroundPos = { x: solved.gx, y: solved.gy, z: solved.gz };
 
       secondaryCrashEvents.push({
         id: `dmg_crash_${sp.id}`,
@@ -2062,6 +2940,10 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
     damageEvents.sort((a, b) => a.t - b.t);
   }
 
+  filters.sort((a, b) => a.t - b.t || a.seq - b.seq);
+  xrays.sort((a, b) => a.t - b.t || a.seq - b.seq);
+  hudStats.sort((a, b) => a.t - b.t || a.seq - b.seq);
+
   return {
     sceneId,
     durationSec,
@@ -2074,6 +2956,9 @@ export function compileTacDsl(source: string): CompiledTacTimeline {
     overlays,
     callouts,
     locks,
+    filters,
+    xrays,
+    hudStats,
     derivedImpacts,
     damageEvents,
     unitDestructions,
@@ -2091,16 +2976,63 @@ export function evaluateTacAtTime(
   rawT: number,
   aspect: number = 9 / 16,
 ): EvaluatedTacFrame {
-  const t = Math.max(0, Math.min(timeline.durationSec, Number.isFinite(rawT) ? rawT : 0));
+  const scriptT = Math.max(0, Math.min(timeline.durationSec, Number.isFinite(rawT) ? rawT : 0));
+
+  // Pure deterministic piecewise-linear time warp for XRAY slow-motion windows
+  let simT = scriptT;
+  let timeScale = 1;
+  let activeXray: EvaluatedTacXray | null = null;
+  if (timeline.xrays && timeline.xrays.length > 0) {
+    let cursor = 0;
+    let accumSim = 0;
+    for (let i = 0; i < timeline.xrays.length; i++) {
+      const xr = timeline.xrays[i];
+      const wStart = Math.max(cursor, xr.t);
+      const wEnd = xr.t + xr.dur;
+      if (wEnd <= cursor) continue;
+      if (scriptT <= wStart) {
+        accumSim += scriptT - cursor;
+        cursor = scriptT;
+        break;
+      }
+      accumSim += wStart - cursor;
+      cursor = wStart;
+      if (scriptT <= wEnd) {
+        const dtIn = scriptT - wStart;
+        accumSim += dtIn * xr.slow;
+        cursor = scriptT;
+        timeScale = xr.slow;
+        activeXray = {
+          id: xr.id,
+          actorId: xr.actorId,
+          age: scriptT - xr.t,
+          dur: xr.dur,
+          slow: xr.slow,
+        };
+        break;
+      }
+      accumSim += (wEnd - wStart) * xr.slow;
+      cursor = wEnd;
+    }
+    if (cursor < scriptT) {
+      accumSim += scriptT - cursor;
+    }
+    simT = Math.max(0, Math.min(timeline.durationSec, accumSim));
+  }
+
+  // Evaluate kinematic simulation at simT; keep cameras/filters/overlays anchored to scriptT
+  const t = simT;
 
   // Pre-build per-unit kinematics segments cleanly
   const segsByUnit = new Map<string, PosSegment[]>();
   const evadesByUnit = new Map<string, Array<{ tStart: number; fx: string }>>();
+  const dropsByUnit = new Map<string, DropInInterval[]>();
   const ordersByUnit = new Map<string, TacOrder[]>();
 
   for (const sp of timeline.spawns) {
     segsByUnit.set(sp.id, []);
     evadesByUnit.set(sp.id, []);
+    dropsByUnit.set(sp.id, []);
     ordersByUnit.set(sp.id, []);
   }
 
@@ -2109,11 +3041,32 @@ export function evaluateTacAtTime(
     if (ord.kind === 'EVADE') {
       evadesByUnit.get(ord.actorId)?.push({ tStart: ord.t, fx: ord.fx ?? 'flare' });
     }
-    if (ord.kind === 'MOVE' || ord.kind === 'FLY_TO') {
+    if (ord.kind === 'DROP_IN') {
       const sp = timeline.spawnMap[ord.actorId];
       const segs = segsByUnit.get(ord.actorId)!;
       const evs = evadesByUnit.get(ord.actorId)!;
-      const curPos = sampleUnitPositionFromSegments(sp, segs, evs, timeline.terrain, ord.t);
+      const drops = dropsByUnit.get(ord.actorId)!;
+      const curPos = sampleUnitPositionFromSegments(sp, segs, evs, timeline.terrain, ord.t, drops);
+      drops.push({
+        tStart: ord.t,
+        dur: Math.max(0.05, ord.dur ?? 0.6),
+        height: Math.max(0, ord.height ?? 45),
+        landX: curPos.x,
+        landZ: curPos.z,
+      });
+    } else if (ord.kind === 'MOVE' || ord.kind === 'FLY_TO') {
+      const sp = timeline.spawnMap[ord.actorId];
+      const dMetaOrd = timeline.unitDestructions[ord.actorId];
+      const cancelAtDestroy =
+        Boolean(dMetaOrd) && (ord.kind === 'FLY_TO' || isAirborneAssetName(sp.asset));
+      if (cancelAtDestroy && ord.t >= dMetaOrd.destroyedAt) {
+        // Aircraft destroyed: cancel any queued FLY_TO / MOVE target immediately
+        continue;
+      }
+      const segs = segsByUnit.get(ord.actorId)!;
+      const evs = evadesByUnit.get(ord.actorId)!;
+      const drops = dropsByUnit.get(ord.actorId)!;
+      const curPos = sampleUnitPositionFromSegments(sp, segs, evs, timeline.terrain, ord.t, drops);
       const prev = segs[segs.length - 1];
       if (prev && prev.tEnd > ord.t) {
         prev.tEnd = ord.t;
@@ -2128,22 +3081,40 @@ export function evaluateTacAtTime(
       const moveDur = Math.max(0.05, dist / Math.max(0.1, spd));
       const yawFacingMove = Math.hypot(dx, dz) > 0.05 ? Math.atan2(-dz, dx) : sp.yawRad;
       const airborne = ord.kind === 'FLY_TO' || isAirborneAssetName(sp.asset) || dest.y > 0.25 || curPos.y > 0.25;
-      segs.push({
-        tStart: ord.t,
-        tEnd: ord.t + moveDur,
-        from: curPos,
-        to: dest,
-        yawFacingMove,
-        airborne,
-        rollHint: ord.rollRad,
-      });
+      const segEnd = ord.t + moveDur;
+      if (cancelAtDestroy && segEnd > dMetaOrd.destroyedAt) {
+        const clampedSeg: PosSegment = {
+          tStart: ord.t,
+          tEnd: segEnd,
+          from: curPos,
+          to: dest,
+          yawFacingMove,
+          airborne,
+          rollHint: ord.rollRad,
+        };
+        segs.push(clampedSeg);
+        const stopPos = sampleUnitPositionFromSegments(sp, segs, evs, timeline.terrain, dMetaOrd.destroyedAt, drops);
+        clampedSeg.tEnd = dMetaOrd.destroyedAt;
+        clampedSeg.to = stopPos;
+      } else {
+        segs.push({
+          tStart: ord.t,
+          tEnd: segEnd,
+          from: curPos,
+          to: dest,
+          yawFacingMove,
+          airborne,
+          rollHint: ord.rollRad,
+        });
+      }
     } else if (ord.kind === 'HOLD' || ord.kind === 'EXPLODE') {
       const sp = timeline.spawnMap[ord.actorId];
       const segs = segsByUnit.get(ord.actorId)!;
       const evs = evadesByUnit.get(ord.actorId)!;
+      const drops = dropsByUnit.get(ord.actorId)!;
       const prev = segs[segs.length - 1];
       if (prev && prev.tEnd > ord.t) {
-        prev.to = sampleUnitPositionFromSegments(sp, segs, evs, timeline.terrain, ord.t);
+        prev.to = sampleUnitPositionFromSegments(sp, segs, evs, timeline.terrain, ord.t, drops);
         prev.tEnd = ord.t;
       }
     }
@@ -2160,6 +3131,7 @@ export function evaluateTacAtTime(
       evadesByUnit.get(id) ?? [],
       timeline.terrain,
       evalT,
+      dropsByUnit.get(id) ?? [],
     );
     if (evalT === t) posCache.set(id, p);
     return p;
@@ -2186,9 +3158,14 @@ export function evaluateTacAtTime(
     let evadeFx: string | undefined;
     let aimTargetId: string | undefined;
 
+    const dMetaYaw = timeline.unitDestructions[sp.id];
     for (let i = 0; i < uOrders.length; i++) {
       const ord = uOrders[i];
       if (ord.t > t) break;
+      if (spAirborne && dMetaYaw && ord.t >= dMetaYaw.destroyedAt) {
+        activeOrder = 'HOLD';
+        break;
+      }
       const dt = t - ord.t;
       activeOrder = ord.kind;
 
@@ -2252,6 +3229,7 @@ export function evaluateTacAtTime(
     }
 
     // Ground/naval units smoothly point toward AIM/FIRE targets (airborne jets keep flight heading)
+    let aimYawDeltaRad = 0;
     if (!spAirborne && aimTargetId && timeline.spawnMap[aimTargetId]) {
       const aimOrder = [...uOrders]
         .reverse()
@@ -2263,6 +3241,7 @@ export function evaluateTacAtTime(
         const targetYaw = Math.atan2(-dz, dx);
         const aimDt = aimOrder ? t - aimOrder.t : 1;
         yawRad = lerpAngleRad(yawRad, targetYaw, aimOrder?.kind === 'FIRE' ? 1 : smooth01(aimDt / 0.3));
+        aimYawDeltaRad = wrapAngleRad(targetYaw - yawRad) * smooth01(aimDt / 0.25);
       }
     }
 
@@ -2346,10 +3325,18 @@ export function evaluateTacAtTime(
       const exVx = brokenDir.x * 2.8 + rightX * ejectSide * 3.4;
       const exVz = brokenDir.z * 2.8 + rightZ * ejectSide * 3.4;
       const exVy = 2.6;
-      const dx = brokenPos.x + exVx * dtB;
-      const dz = brokenPos.z + exVz * dtB;
+      const steppedB = integrateQuadraticDrag(
+        brokenPos,
+        { x: exVx, y: exVy, z: exVz },
+        dtB,
+        0.045,
+        TAC_GRAVITY_MS2,
+        TAC_GLOBAL_WIND_XZ,
+      );
+      const dx = steppedB.pos.x;
+      const dz = steppedB.pos.z;
       const gY = sampleGroundHeight(timeline.terrain, dx, dz);
-      const rawY = brokenPos.y + exVy * dtB - 0.5 * 9.8 * dtB * dtB;
+      const rawY = steppedB.pos.y;
       const grounded = rawY <= gY + 0.14;
       debrisPieces.push({
         id: `debris_${sp.id}_${brokenPart}`,
@@ -2373,13 +3360,12 @@ export function evaluateTacAtTime(
       const dtRaw = Math.max(0, t - dMeta.destroyedAt);
       const dtMax = Math.max(0, dMeta.crashGroundAt - dMeta.destroyedAt);
       if (t < dMeta.crashGroundAt - 1e-6) {
-        // Ballistic crash curve with forward drift, nose-down pitch, and rolling spin
+        // Ballistic crash curve with quadratic drag, wind drift, nose-down pitch, and rolling spin
         crashDt = dtRaw;
-        const cx = dMeta.destroyPos.x + crashVx * dtRaw;
-        const cz = dMeta.destroyPos.z + crashVz * dtRaw;
-        const groundY = sampleGroundHeight(timeline.terrain, cx, cz);
-        const cy = Math.max(groundY, dMeta.destroyPos.y - 0.5 * 9.8 * dtRaw * dtRaw);
-        finalPos = { x: cx, y: cy, z: cz };
+        const cPos = evalAirCrashAtDt(dMeta.destroyPos, crashVx, crashVz, dtRaw);
+        const groundY = sampleGroundHeight(timeline.terrain, cPos.x, cPos.z);
+        const cy = Math.max(groundY, cPos.y);
+        finalPos = { x: cPos.x, y: cy, z: cPos.z };
         yawRad = dMeta.destroyYawRad;
         pitchRad = -Math.min(1.1, dtRaw * 1.4);
         rollRad = dMeta.destroyRollRad + dtRaw * 4.2;
@@ -2455,7 +3441,152 @@ export function evaluateTacAtTime(
       }
     }
 
+    // Continuous rolling-terrain grounding & gentle surface-normal pitch/roll alignment
+    const unitDropListCheck = dropsByUnit.get(sp.id) ?? [];
+    const inActiveDrop = unitDropListCheck.some((d) => t >= d.tStart && t < d.tStart + d.dur);
+    if (
+      !spAirborne &&
+      !spBoat &&
+      !isAirCrash &&
+      !inActiveDrop &&
+      (timeline.terrain === 'desert_dunes' ||
+        timeline.terrain === 'snow_ridges' ||
+        timeline.terrain === 'muddy_plains' ||
+        timeline.terrain === 'beach_coast')
+    ) {
+      finalPos.y = sampleGroundHeight(timeline.terrain, finalPos.x, finalPos.z);
+      const nrm = sampleGroundNormal(timeline.terrain, finalPos.x, finalPos.z);
+      const fwdX = Math.cos(yawRad);
+      const fwdZ = -Math.sin(yawRad);
+      const rightX = Math.sin(yawRad);
+      const rightZ = Math.cos(yawRad);
+      const slopePitch = -(nrm.x * fwdX + nrm.z * fwdZ);
+      const slopeRoll = nrm.x * rightX + nrm.z * rightZ;
+      pitchRad += Math.max(-0.28, Math.min(0.28, slopePitch));
+      rollRad += Math.max(-0.28, Math.min(0.28, slopeRoll));
+    }
+
     const damaged = (hp > 0 && hp < 60) || wingBroken || (!alive && spBoat);
+
+    let unitSpeed = 0;
+    if (alive && !crashGrounded) {
+      const sDt = 0.05;
+      const t0 = t >= sDt ? t - sDt : t;
+      const t1 = t >= sDt ? t : Math.min(timeline.durationSec, t + sDt);
+      const spanDt = t1 - t0;
+      if (spanDt > 1e-4) {
+        const p0 = getPos(sp.id, t0);
+        const p1 = getPos(sp.id, t1);
+        unitSpeed = Math.hypot(p1.x - p0.x, p1.y - p0.y, p1.z - p0.z) / spanDt;
+      }
+
+      // Automatic aircraft turn-bank coupling: bank wings into turns proportional to turnRate * speed
+      if (spAirborne && !isAirCrash && unitSpeed > 1.5) {
+        const bDt = 0.08;
+        const tb0 = Math.max(0, t - bDt);
+        const tbMid = Math.max(tb0 + 0.02, Math.min(timeline.durationSec - 0.02, t));
+        const tb1 = Math.min(timeline.durationSec, t + bDt);
+        const pa = getPos(sp.id, tb0);
+        const pb = getPos(sp.id, tbMid);
+        const pc = getPos(sp.id, tb1);
+        const vax = pb.x - pa.x;
+        const vaz = pb.z - pa.z;
+        const vbx = pc.x - pb.x;
+        const vbz = pc.z - pb.z;
+        if (Math.hypot(vax, vaz) > 0.08 && Math.hypot(vbx, vbz) > 0.08 && tb1 - tb0 > 0.04) {
+          const yawA = Math.atan2(-vaz, vax);
+          const yawB = Math.atan2(-vbz, vbx);
+          const turnRate = wrapAngleRad(yawB - yawA) / ((tb1 - tb0) * 0.5);
+          const autoBank = Math.max(-0.78, Math.min(0.78, -turnRate * unitSpeed * 0.042));
+          rollRad += autoBank;
+        }
+      }
+    }
+
+    const visible = sp.spawnAt === undefined || t >= sp.spawnAt - 1e-6;
+    let explodedAmount = 0;
+    let explodedSpread: number | undefined;
+    let hadExplodeOrder = false;
+    for (let i = 0; i < uOrders.length; i++) {
+      const ord = uOrders[i];
+      if (ord.kind !== 'EXPLODE_VIEW' && ord.kind !== 'ASSEMBLE') continue;
+      if (ord.spread !== undefined) explodedSpread = ord.spread;
+      const dur = Math.max(0.05, ord.dur ?? 1.2);
+      if (ord.kind === 'EXPLODE_VIEW') {
+        hadExplodeOrder = true;
+        if (t >= ord.t) {
+          const u = smooth01((t - ord.t) / dur);
+          explodedAmount = explodedAmount + (1 - explodedAmount) * u;
+        }
+      } else {
+        // ASSEMBLE with no preceding EXPLODE_VIEW acts as a clean 1 -> 0 build reveal
+        if (!hadExplodeOrder && t < ord.t) {
+          explodedAmount = 1;
+        } else if (t >= ord.t) {
+          const u = smooth01((t - ord.t) / dur);
+          const startAmt = hadExplodeOrder ? explodedAmount : 1;
+          explodedAmount = startAmt * (1 - u);
+        }
+      }
+    }
+
+    let dropTouchdownAge: number | null = null;
+    const unitDropList = dropsByUnit.get(sp.id);
+    if (unitDropList && unitDropList.length > 0) {
+      for (let di = 0; di < unitDropList.length; di++) {
+        const tLand = unitDropList[di].tStart + unitDropList[di].dur;
+        const age = t - tLand;
+        if (age >= 0 && age <= 0.26) {
+          if (dropTouchdownAge === null || age < dropTouchdownAge) {
+            dropTouchdownAge = age;
+          }
+        }
+      }
+    }
+
+    // Clamp non-orbital units inside expanded ±400m ground / ±150m sky ceiling bounds
+    if (timeline.terrain !== 'orbital_earth') {
+      finalPos = {
+        x: Math.max(-TAC_ARENA_HALF_M, Math.min(TAC_ARENA_HALF_M, finalPos.x)),
+        y: Math.min(TAC_SKY_CEILING_M, finalPos.y),
+        z: Math.max(-TAC_ARENA_HALF_M, Math.min(TAC_ARENA_HALF_M, finalPos.z)),
+      };
+    }
+
+    let moveLeanPitch = 0;
+    let moveLeanRoll = 0;
+    if (alive && !crashGrounded) {
+      const aDt = 0.08;
+      const tPrev = Math.max(0, t - aDt);
+      const tNext = Math.min(timeline.durationSec, t + aDt);
+      const dt1 = t - tPrev;
+      const dt2 = tNext - t;
+      if (dt1 > 1e-4 && dt2 > 1e-4) {
+        const pPrev = getPos(sp.id, tPrev);
+        const pCurr = getPos(sp.id, t);
+        const pNext = getPos(sp.id, tNext);
+        const vx1 = (pCurr.x - pPrev.x) / dt1;
+        const vz1 = (pCurr.z - pPrev.z) / dt1;
+        const vx2 = (pNext.x - pCurr.x) / dt2;
+        const vz2 = (pNext.z - pCurr.z) / dt2;
+        const span = 0.5 * (dt1 + dt2);
+        const ax = (vx2 - vx1) / span;
+        const az = (vz2 - vz1) / span;
+        if (unitSpeed > 0.04 || Math.hypot(ax, az) > 0.35) {
+          const fwdX = Math.cos(yawRad);
+          const fwdZ = -Math.sin(yawRad);
+          const rightX = Math.sin(yawRad);
+          const rightZ = Math.cos(yawRad);
+          const aFwd = ax * fwdX + az * fwdZ;
+          const aLat = ax * rightX + az * rightZ;
+          const maxPitch = spAirborne ? 0.14 : 0.12;
+          const maxRoll = spAirborne ? 0.28 : 0.14;
+          // Squat nose up on hard acceleration, dive nose down on braking; roll outward on high-speed turns
+          moveLeanPitch = Math.max(-maxPitch, Math.min(maxPitch, aFwd * (spAirborne ? 0.01 : 0.018)));
+          moveLeanRoll = Math.max(-maxRoll, Math.min(maxRoll, -aLat * (spAirborne ? 0.018 : 0.02)));
+        }
+      }
+    }
 
     const evalUnit: EvaluatedTacUnit = {
       id: sp.id,
@@ -2493,7 +3624,15 @@ export function evaluateTacAtTime(
       hitFlash,
       evading,
       evadeFx,
-      activeOrder,
+      activeOrder: isAirCrash || !alive ? 'HOLD' : activeOrder,
+      speed: unitSpeed,
+      visible,
+      explodedAmount: Math.max(0, Math.min(1, explodedAmount)),
+      explodedSpread,
+      aimYawDeltaRad,
+      dropTouchdownAge,
+      moveLeanPitch,
+      moveLeanRoll,
     };
     units[sp.id] = evalUnit;
     unitList.push(evalUnit);
@@ -2616,17 +3755,49 @@ export function evaluateTacAtTime(
           vy = (2 * omt * (c1.y - apex.y) + 2 * bu * (p1.y - c1.y)) / boostDur;
           vz = (2 * omt * (c1.z - apex.z) + 2 * bu * (p1.z - c1.z)) / boostDur;
         }
+      } else if (imp.isBallisticDrop && imp.launchVelXZ) {
+        // Real forward-velocity bomb drop under 9.81 m/s² gravity, smoothly guided to target at u=1
+        const bx = p0.x + imp.launchVelXZ.x * fireAge;
+        const bz = p0.z + imp.launchVelXZ.z * fireAge;
+        const endFreeX = p0.x + imp.launchVelXZ.x * flightDur;
+        const endFreeZ = p0.z + imp.launchVelXZ.z * flightDur;
+        const blendXZ = u * u;
+        const px = bx + (p1.x - endFreeX) * blendXZ;
+        const pz = bz + (p1.z - endFreeZ) * blendXZ;
+
+        const gDrop = 0.5 * TAC_GRAVITY_MS2 * fireAge * fireAge;
+        const endDrop = 0.5 * TAC_GRAVITY_MS2 * flightDur * flightDur;
+        const freeY = p0.y - gDrop;
+        const endFreeY = p0.y - endDrop;
+        const py = freeY + (p1.y - endFreeY) * u;
+
+        pos = { x: px, y: py, z: pz };
+        vx = imp.launchVelXZ.x + (2 * u * (p1.x - endFreeX)) / flightDur;
+        vy = -TAC_GRAVITY_MS2 * fireAge + (p1.y - endFreeY) / flightDur;
+        vz = imp.launchVelXZ.z + (2 * u * (p1.z - endFreeZ)) / flightDur;
       } else {
-        const arc = imp.arcHeight * 4 * u * (1 - u);
+        // Subtle aerodynamic drag shaping for shells & terminal-velocity acceleration for kinetic rods
+        // while keeping launchPos (u=0) and impactPos (u=1) strictly exact.
+        const isShellArc = imp.weaponKind === 'shell' || imp.weaponKind === 'apfsds';
+        const isRodDrop = imp.weaponKind === 'kinetic_rod';
+        const uEff = isRodDrop ? Math.pow(u, 1.18) : u;
+        const duDt = isRodDrop
+          ? (1.18 * Math.pow(Math.max(1e-3, u), 0.18)) / flightDur
+          : 1 / flightDur;
+        const dragSkew = isShellArc ? 0.85 + 0.3 * uEff : 1;
+        const arc = imp.arcHeight * 4 * uEff * (1 - uEff) * dragSkew;
         pos = {
-          x: p0.x + (p1.x - p0.x) * u,
-          y: p0.y + (p1.y - p0.y) * u + arc,
-          z: p0.z + (p1.z - p0.z) * u,
+          x: p0.x + (p1.x - p0.x) * uEff,
+          y: p0.y + (p1.y - p0.y) * uEff + arc,
+          z: p0.z + (p1.z - p0.z) * uEff,
         };
-        const dArcDt = (imp.arcHeight * 4 * (1 - 2 * u)) / flightDur;
-        vx = (p1.x - p0.x) / flightDur;
-        vy = (p1.y - p0.y) / flightDur + dArcDt;
-        vz = (p1.z - p0.z) / flightDur;
+        const dArcDu =
+          imp.arcHeight *
+          4 *
+          ((1 - 2 * uEff) * dragSkew + (isShellArc ? 0.3 * uEff * (1 - uEff) : 0));
+        vx = (p1.x - p0.x) * duDt;
+        vy = (p1.y - p0.y) * duDt + dArcDu * duDt;
+        vz = (p1.z - p0.z) * duDt;
         if (boosterLit && u < 0.35) launchPhase = 'boost';
       }
 
@@ -2783,12 +3954,16 @@ export function evaluateTacAtTime(
     }
   }
 
-  // 1) Major impact ground shockwave rings (damage >= 60 or EXPLODE) fading over 0.45s
+  // 1) Radial ground shockwave rings on IMPACT, EXPLODE, and CRASH_IMPACT fading over 0.45s
   const shockwaves: EvaluatedTacShockwave[] = [];
   for (const ev of timeline.damageEvents) {
     if (ev.fx?.toUpperCase() === 'SPLASH') continue;
-    const isMajor = ev.damage >= 60 || ev.kind === 'explode' || ev.fx === 'CRASH_IMPACT';
-    if (!isMajor) continue;
+    const isShock =
+      ev.kind === 'impact' ||
+      ev.kind === 'explode' ||
+      ev.damage >= 60 ||
+      ev.fx === 'CRASH_IMPACT';
+    if (!isShock) continue;
     const age = t - ev.t;
     if (age >= 0 && age <= TAC_MAJOR_SHOCKWAVE_DUR_SEC) {
       const gY = sampleGroundHeight(timeline.terrain, ev.pos.x, ev.pos.z);
@@ -2809,14 +3984,116 @@ export function evaluateTacAtTime(
     if (ev.fx?.toUpperCase() === 'SPLASH') continue;
     if (t < ev.t) continue;
     const gY = sampleGroundHeight(timeline.terrain, ev.pos.x, ev.pos.z);
-    const isGroundHit = ev.fx === 'CRASH_IMPACT' || ev.pos.y <= gY + 2.4;
+    const isGroundHit = ev.fx === 'CRASH_IMPACT' || ev.pos.y <= gY + 2.6;
     if (!isGroundHit) continue;
     scorchMarks.push({
       id: `sc_${ev.id}`,
       pos: { x: ev.pos.x, y: gY, z: ev.pos.z },
-      scale: ev.fx === 'CRASH_IMPACT' ? 1.75 : Math.max(0.85, ev.scale * 1.15),
+      scale: ev.fx === 'CRASH_IMPACT' ? 2.15 : Math.max(1.0, ev.scale * 1.35),
       age: t - ev.t,
     });
+  }
+
+  // 3b) Deterministic tumbling detached debris chunks ejected on EXPLODE / CRASH_IMPACT
+  const hashStr = (s: string): number => {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  };
+  for (const ev of timeline.damageEvents) {
+    if (ev.fx?.toUpperCase() === 'SPLASH') continue;
+    const isHeavy = ev.kind === 'explode' || ev.fx === 'EXPLODE' || ev.fx === 'CRASH_IMPACT' || ev.damage >= 60;
+    if (!isHeavy) continue;
+    const age = t - ev.t;
+    if (age < 0 || age > 9.0) continue;
+    const baseSeed = hashStr(ev.id);
+    const chunkCount = 6;
+    const g = TAC_GRAVITY_MS2;
+    const startY = Math.max(ev.pos.y, sampleGroundHeight(timeline.terrain, ev.pos.x, ev.pos.z) + 0.4);
+    for (let c = 0; c < chunkCount; c++) {
+      const s1 = ((Math.imul(baseSeed ^ (c * 2654435761), 1597334677) >>> 0) % 1000) / 1000;
+      const s2 = ((Math.imul(baseSeed ^ ((c + 11) * 2246822519), 3266489917) >>> 0) % 1000) / 1000;
+      const s3 = ((Math.imul(baseSeed ^ ((c + 29) * 3266489917), 668265263) >>> 0) % 1000) / 1000;
+      const angle = (c / chunkCount) * Math.PI * 2 + (s1 - 0.5) * 0.7;
+      const speedH = 3.6 + s2 * 8.4;
+      const vx0 = Math.cos(angle) * speedH;
+      const vz0 = Math.sin(angle) * speedH;
+      const vy0 = 5.4 + s3 * 7.6;
+      const kChunkDrag = 0.055 + s1 * 0.035;
+
+      // Integrate quadratic air drag + gravity (9.81 m/s²) + gentle wind drift
+      const dragRes = integrateQuadraticDrag(
+        { x: ev.pos.x, y: startY, z: ev.pos.z },
+        { x: vx0, y: vy0, z: vz0 },
+        age,
+        kChunkDrag,
+        g,
+        TAC_GLOBAL_WIND_XZ,
+      );
+      let px = dragRes.pos.x;
+      let pz = dragRes.pos.z;
+      let py = dragRes.pos.y;
+      const groundY = sampleGroundHeight(timeline.terrain, px, pz);
+      let grounded = false;
+      let rotScale = age;
+
+      if (py <= groundY + 0.16 && age > 0.1) {
+        // Approximate bounce with air-damped energy loss
+        const impactRes = integrateQuadraticDrag(
+          { x: ev.pos.x, y: startY, z: ev.pos.z },
+          { x: vx0, y: vy0, z: vz0 },
+          Math.max(0.08, age - 0.04),
+          kChunkDrag,
+          g,
+          TAC_GLOBAL_WIND_XZ,
+        );
+        const vImpact = Math.max(0, -impactRes.vel.y) * 0.34;
+        if (vImpact > 0.9 && age < 3.6) {
+          py = groundY + 0.16 + Math.min(1.1, vImpact * 0.08);
+          rotScale = age * 0.55;
+        } else {
+          py = groundY + 0.16;
+          grounded = true;
+          rotScale = Math.min(age, 1.8);
+        }
+      }
+
+      // Secondary radial blast falloff push (1 / d² clamped) from any other nearby explosion
+      const otherBlasts: Array<{ pos: Vec3; age: number; scale?: number; durationSec?: number }> = [];
+      for (let bi = 0; bi < timeline.damageEvents.length; bi++) {
+        const bEv = timeline.damageEvents[bi];
+        if (bEv.id === ev.id || bEv.fx?.toUpperCase() === 'SPLASH') continue;
+        const bAge = t - bEv.t;
+        if (bAge < 0 || bAge > 3.2) continue;
+        const bHeavy = bEv.kind === 'explode' || bEv.fx === 'EXPLODE' || bEv.fx === 'CRASH_IMPACT' || bEv.damage >= 50;
+        if (!bHeavy) continue;
+        otherBlasts.push({ pos: bEv.pos, age: bAge, scale: bEv.scale, durationSec: 3.2 });
+      }
+      if (otherBlasts.length > 0) {
+        const push = computeBlastImpulse({ x: px, y: py, z: pz }, t, otherBlasts, 36, 9.5);
+        px += push.x * 0.42;
+        py = Math.max(groundY + 0.16, py + push.y * 0.32);
+        pz += push.z * 0.42;
+      }
+
+      debrisPieces.push({
+        id: `chunk_${ev.id}_${c}`,
+        unitId: ev.actorId,
+        part: 'chunk',
+        pos: { x: px, y: Math.max(groundY + 0.14, py), z: pz },
+        rot: {
+          x: s1 * 6 + rotScale * (4.2 + s2 * 5.5),
+          y: s2 * 6 + rotScale * (3.1 + s3 * 4.2),
+          z: s3 * 6 + rotScale * (5.0 + s1 * 4.8),
+        },
+        age,
+        grounded,
+        scale: 0.65 + s3 * 1.15,
+      });
+    }
   }
 
   // 2) Motion dust behind moving ground units (terrain-matched color) & faint wingtip contrails behind flying jets
@@ -2836,9 +4113,46 @@ export function evaluateTacAtTime(
 
   for (const sp of timeline.spawns) {
     const u = units[sp.id];
-    if (!u || !u.alive) continue;
+    if (!u || !u.alive || !u.visible) continue;
     const dMeta = timeline.unitDestructions[sp.id];
     if (dMeta && t >= dMeta.destroyedAt) continue;
+
+    // Emit radial terrain-matched dust burst on DROP_IN touchdown
+    const unitDrops = dropsByUnit.get(sp.id) ?? [];
+    for (let dIdx = 0; dIdx < unitDrops.length; dIdx++) {
+      const dr = unitDrops[dIdx];
+      const tLand = dr.tStart + dr.dur;
+      const landAge = t - tLand;
+      if (landAge >= 0 && landAge <= 0.85) {
+        const gY = sampleGroundHeight(timeline.terrain, dr.landX, dr.landZ);
+        const frac = landAge / 0.85;
+        const ringCount = 10;
+        for (let k = 0; k < ringCount; k++) {
+          const ang = (k / ringCount) * Math.PI * 2 + dIdx * 0.4;
+          const dist = 0.8 + frac * 5.2;
+          dustPuffs.push({
+            id: `dropdust_${sp.id}_${dIdx}_${k}`,
+            pos: {
+              x: dr.landX + Math.cos(ang) * dist,
+              y: gY + 0.35 + frac * 1.4,
+              z: dr.landZ + Math.sin(ang) * dist,
+            },
+            age: landAge,
+            size: 1.0 + frac * 1.9,
+            opacity: Math.max(0, (1 - frac) * 0.58),
+            colorHex: dustColorHex,
+          });
+        }
+        shockwaves.push({
+          id: `dropsw_${sp.id}_${dIdx}`,
+          actorId: sp.id,
+          pos: { x: dr.landX, y: gY + 0.08, z: dr.landZ },
+          age: landAge,
+          durationSec: 0.48,
+          scale: 1.25,
+        });
+      }
+    }
 
     const airborne = isAirborneAssetName(sp.asset) || u.pos.y > 1.2;
     const probeDt = 0.05;
@@ -2928,11 +4242,67 @@ export function evaluateTacAtTime(
     }
   }
 
-  // Active GMTI Radar 2D sweep overlay + wet brown/blue LENS_SMEAR effect
+  // Active cinematic FILTER cue (holds until dur elapses or next FILTER overrides; NONE clears)
+  let activeFilter: EvaluatedTacFilter | null = null;
+  if (timeline.filters && timeline.filters.length > 0) {
+    let matched: TacFilterCue | null = null;
+    for (let i = 0; i < timeline.filters.length; i++) {
+      const flt = timeline.filters[i];
+      if (flt.t > scriptT) break;
+      if (flt.dur === undefined || scriptT <= flt.t + flt.dur) {
+        matched = flt;
+      }
+    }
+    if (matched && matched.mode !== 'NONE') {
+      activeFilter = {
+        id: matched.id,
+        mode: matched.mode,
+        age: Math.max(0, scriptT - matched.t),
+        dur: matched.dur ?? null,
+      };
+    }
+  }
+
+  // Active HUD_STAT live counter (smoothly ticks from previous value to target value on each update)
+  let activeHudStat: EvaluatedTacHudStat | null = null;
+  if (timeline.hudStats && timeline.hudStats.length > 0) {
+    let prevValue = 0;
+    let activeCue: TacHudStatCue | null = null;
+    for (let i = 0; i < timeline.hudStats.length; i++) {
+      const hs = timeline.hudStats[i];
+      if (hs.t > scriptT) break;
+      if (hs.clear) {
+        activeCue = null;
+        prevValue = 0;
+      } else {
+        if (activeCue) prevValue = activeCue.value;
+        activeCue = hs;
+      }
+    }
+    if (activeCue) {
+      const age = Math.max(0, scriptT - activeCue.t);
+      const u = Math.min(1, age / Math.max(0.12, activeCue.tickDur));
+      const easeOut = 1 - Math.pow(1 - u, 3);
+      const displayValue = prevValue + (activeCue.value - prevValue) * easeOut;
+      activeHudStat = {
+        id: activeCue.id,
+        label: activeCue.label,
+        fromValue: prevValue,
+        toValue: activeCue.value,
+        displayValue,
+        prefix: activeCue.prefix,
+        suffix: activeCue.suffix,
+        progress: u,
+      };
+    }
+  }
+
+  // Active GMTI Radar 2D sweep overlay + wet brown/blue LENS_SMEAR + optional VOX_MAP
   let activeRadar: EvaluatedTacRadar | null = null;
   let activeLensSmear: EvaluatedTacLensSmear | null = null;
+  let activeVoxMap: EvaluatedTacVoxMap | null = null;
   for (const ov of timeline.overlays) {
-    const age = t - ov.t;
+    const age = scriptT - ov.t;
     if (age >= 0 && age <= ov.dur) {
       if (ov.kind === 'RADAR') {
         const fadeIn = Math.min(1, age / 0.25);
@@ -2955,6 +4325,16 @@ export function evaluateTacAtTime(
           dur: ov.dur,
           opacity: Math.max(0, Math.min(fadeIn, fadeOut)),
           dripProgress: Math.max(0, Math.min(1, age / Math.max(0.4, ov.dur))),
+        };
+      } else if (ov.kind === 'VOX_MAP' && ov.voxMapSpec) {
+        const fadeIn = Math.min(1, age / 0.35);
+        const fadeOut = Math.min(1, (ov.dur - age) / 0.35);
+        activeVoxMap = {
+          id: ov.id,
+          spec: ov.voxMapSpec,
+          age,
+          dur: ov.dur,
+          opacity: Math.max(0, Math.min(fadeIn, fadeOut)),
         };
       }
     }
@@ -2997,6 +4377,7 @@ export function evaluateTacAtTime(
           age,
           dur: co.dur,
           opacity: Math.max(0, Math.min(fadeIn, fadeOut)),
+          size: co.size ?? 'md',
         });
       }
     }
@@ -3023,10 +4404,10 @@ export function evaluateTacAtTime(
     }
   }
 
-  // Active camera cue at timestamp t
+  // Active camera cue at timestamp scriptT (never delayed by XRAY slow-mo warps)
   let activeCam = timeline.cameras[0];
   for (let i = 0; i < timeline.cameras.length; i++) {
-    if (timeline.cameras[i].t <= t) activeCam = timeline.cameras[i];
+    if (timeline.cameras[i].t <= scriptT) activeCam = timeline.cameras[i];
     else break;
   }
 
@@ -3085,7 +4466,7 @@ export function evaluateTacAtTime(
       if (ev.t > latestImpSec) latestImpSec = ev.t;
       if (
         ev.fx?.toUpperCase() !== 'SPLASH' &&
-        (ev.damage >= 60 || ev.kind === 'explode' || ev.fx === 'CRASH_IMPACT') &&
+        (ev.kind === 'impact' || ev.kind === 'explode' || ev.damage >= 60 || ev.fx === 'CRASH_IMPACT') &&
         ev.t > latestMajorSec
       ) {
         latestMajorSec = ev.t;
@@ -3099,20 +4480,42 @@ export function evaluateTacAtTime(
   const majorAge = hasRecentMajor ? Math.max(0, t - latestMajorSec) : TAC_MAJOR_SHOCKWAVE_DUR_SEC;
   const majorPulse = hasRecentMajor ? Math.pow(1 - majorAge / TAC_MAJOR_SHOCKWAVE_DUR_SEC, 2) : 0;
 
+  let latestDropSec = -999;
+  for (const sp of timeline.spawns) {
+    const u = units[sp.id];
+    if (!u || !u.visible) continue;
+    const unitDrops = dropsByUnit.get(sp.id) ?? [];
+    for (let i = 0; i < unitDrops.length; i++) {
+      const tLand = unitDrops[i].tStart + unitDrops[i].dur;
+      if (t >= tLand && tLand > latestDropSec) latestDropSec = tLand;
+    }
+  }
+  const hasRecentDrop = latestDropSec > -100 && t - latestDropSec <= 0.42;
+
   const impFb = evalImpactFeedback(
     t,
     hasRecentCrash
       ? latestCrashSec
       : hasRecentMajor
         ? latestMajorSec
-        : latestImpSec > -100 && t - latestImpSec <= 0.65
-          ? latestImpSec
-          : activeCam.preset === 'IMPACT_SHAKE'
-            ? activeCam.t
-            : -999,
+        : hasRecentDrop
+          ? latestDropSec
+          : latestImpSec > -100 && t - latestImpSec <= 0.65
+            ? latestImpSec
+            : activeCam.preset === 'IMPACT_SHAKE'
+              ? activeCam.t
+              : -999,
     TAC_MAJOR_HITSTOP_SEC,
-    hasRecentCrash ? 0.58 : TAC_MAJOR_SHOCKWAVE_DUR_SEC,
-    hasRecentCrash ? 0.46 : hasRecentMajor ? 0.34 : activeCam.preset === 'IMPACT_SHAKE' ? 0.36 : 0.24,
+    hasRecentCrash ? 0.58 : hasRecentDrop ? 0.42 : TAC_MAJOR_SHOCKWAVE_DUR_SEC,
+    hasRecentCrash
+      ? 0.46
+      : hasRecentMajor
+        ? 0.34
+        : hasRecentDrop
+          ? 0.28
+          : activeCam.preset === 'IMPACT_SHAKE'
+            ? 0.36
+            : 0.24,
   );
 
   let camPos: Vec3;
@@ -3206,24 +4609,30 @@ export function evaluateTacAtTime(
       break;
     }
     case 'CHASE': {
+      // Strictly lock to the exact missile fired by primaryId when specified (never hijack another launcher's missile)
+      const matchingProjs = activeCam.primaryId
+        ? projectiles.filter(
+            (p) =>
+              p.attackerId === activeCam.primaryId &&
+              (!activeCam.secondaryId || p.targetId === activeCam.secondaryId),
+          )
+        : projectiles;
       const activeProj =
-        projectiles.find(
-          (p) =>
-            (!activeCam.primaryId || p.attackerId === activeCam.primaryId) &&
-            (!activeCam.secondaryId || p.targetId === activeCam.secondaryId),
-        ) ?? projectiles[0];
+        matchingProjs.length > 0
+          ? matchingProjs.reduce((best, cur) => (cur.tFire >= best.tFire ? cur : best), matchingProjs[0])
+          : undefined;
 
       if (activeProj) {
         const pd = activeProj.dir;
         const projSpan = 3.0;
-        const distForHeight = Math.max(4.8, (projSpan * 0.5) / tanHalfV);
+        const distForHeight = Math.max(5.5, (projSpan * 0.5) / tanHalfV);
         const distForWidth = (projSpan * 0.65) / tanHalfH;
         const dist = Math.max(distForHeight, distForWidth);
         const tgtFocus = uB ? fB : activeProj.impactPos;
         camPos = {
-          x: activeProj.pos.x - pd.x * dist + rightAB.x * Math.min(1.4, dist * 0.14),
-          y: activeProj.pos.y + 1.45,
-          z: activeProj.pos.z - pd.z * dist + rightAB.z * Math.min(1.4, dist * 0.14),
+          x: activeProj.pos.x - pd.x * dist + rightAB.x * Math.min(1.8, dist * 0.16),
+          y: Math.max(activeProj.pos.y + 2.8, 4.2),
+          z: activeProj.pos.z - pd.z * dist + rightAB.z * Math.min(1.8, dist * 0.16),
         };
         camTarget = {
           x: activeProj.pos.x * 0.72 + tgtFocus.x * 0.28,
@@ -3231,14 +4640,14 @@ export function evaluateTacAtTime(
           z: activeProj.pos.z * 0.72 + tgtFocus.z * 0.28,
         };
       } else {
-        const span = 4.4;
-        const distForHeight = Math.max(6.5, (span * 0.5) / tanHalfV);
+        const span = 5.2;
+        const distForHeight = Math.max(8.5, (span * 0.5) / tanHalfV);
         const distForWidth = (span * 0.65) / tanHalfH;
         const dist = Math.max(distForHeight, distForWidth);
         camPos = {
-          x: fA.x - fwdA.x * dist + rightA.x * Math.min(1.8, dist * 0.14),
-          y: fA.y + 1.85,
-          z: fA.z - fwdA.z * dist + rightA.z * Math.min(1.8, dist * 0.14),
+          x: fA.x - fwdA.x * dist + rightA.x * Math.min(2.4, dist * 0.18),
+          y: Math.max(fA.y + 3.4, 4.6),
+          z: fA.z - fwdA.z * dist + rightA.z * Math.min(2.4, dist * 0.18),
         };
         camTarget = fA;
       }
@@ -3265,29 +4674,72 @@ export function evaluateTacAtTime(
       break;
     }
     case 'FLYBY': {
-      const span = 5.6;
-      const distForHeight = Math.max(6.5, (span * 0.5) / tanHalfV);
+      const span = 6.2;
+      const distForHeight = Math.max(9.0, (span * 0.5) / tanHalfV);
       const distForWidth = (span * 0.65) / tanHalfH;
       const dist = Math.max(distForHeight, distForWidth);
       const sweep = -3.8 + Math.min(4.0, tSinceCut) * 1.9;
       camPos = {
         x: fA.x + rightA.x * dist + fwdA.x * sweep,
-        y: fA.y + 1.55,
+        y: Math.max(fA.y + 3.2, 4.8),
         z: fA.z + rightA.z * dist + fwdA.z * sweep,
       };
       camTarget = fA;
       break;
     }
     case 'TOPDOWN': {
-      const mid: Vec3 = uB
-        ? { x: (fA.x + fB.x) * 0.5, y: (fA.y + fB.y) * 0.5, z: (fA.z + fB.z) * 0.5 }
-        : fA;
-      const pairSpan = Math.max(uB ? distAB : 6.0, 6.0);
-      const distForHeight = Math.max(14.0, (pairSpan * 0.55) / tanHalfV);
-      const distForWidth = (pairSpan * 0.65) / tanHalfH;
-      const alt = Math.max(distForHeight, distForWidth);
-      camPos = { x: mid.x, y: alt, z: mid.z + Math.max(2.6, alt * 0.14) };
-      camTarget = mid;
+      const hasExplicitSecondary = Boolean(activeCam.secondaryId && units[activeCam.secondaryId]);
+      if (hasExplicitSecondary && uB) {
+        const mid: Vec3 = {
+          x: (fA.x + fB.x) * 0.5,
+          y: (fA.y + fB.y) * 0.5,
+          z: (fA.z + fB.z) * 0.5,
+        };
+        const pairSpan = Math.max(distAB, 6.0);
+        const distForHeight = Math.max(14.0, (pairSpan * 0.55) / tanHalfV);
+        const distForWidth = (pairSpan * 0.65) / tanHalfH;
+        const alt = Math.max(distForHeight, distForWidth);
+        camPos = { x: mid.x, y: alt, z: mid.z + Math.max(2.6, alt * 0.14) };
+        camTarget = mid;
+      } else {
+        // Single-unit TOPDOWN: frame ONLY uA and nearby friendly base units, never distant off-map enemies
+        const clusterRadius = uA && uA.team === 'prop' ? 12.0 : 14.0;
+        const cluster: Vec3[] = [fA];
+        if (uA) {
+          for (const u of unitList) {
+            if (u.id === uA.id) continue;
+            if (u.team !== uA.team) continue;
+            const dH = Math.hypot(u.pos.x - uA.pos.x, u.pos.z - uA.pos.z);
+            if (dH <= clusterRadius) {
+              cluster.push(unitFocus(u, u.pos));
+            }
+          }
+        }
+        let sumX = 0;
+        let sumY = 0;
+        let sumZ = 0;
+        for (const p of cluster) {
+          sumX += p.x;
+          sumY += p.y;
+          sumZ += p.z;
+        }
+        const mid: Vec3 = {
+          x: sumX / cluster.length,
+          y: sumY / cluster.length,
+          z: sumZ / cluster.length,
+        };
+        let maxR = 3.0;
+        for (const p of cluster) {
+          const r = Math.hypot(p.x - mid.x, p.z - mid.z);
+          if (r > maxR) maxR = r;
+        }
+        const pairSpan = Math.max(6.0, maxR * 2 + 2.4);
+        const distForHeight = Math.max(14.0, (pairSpan * 0.55) / tanHalfV);
+        const distForWidth = (pairSpan * 0.65) / tanHalfH;
+        const alt = Math.max(distForHeight, distForWidth);
+        camPos = { x: mid.x, y: alt, z: mid.z + Math.max(2.6, alt * 0.14) };
+        camTarget = mid;
+      }
       break;
     }
     case 'FLIR': {
@@ -3308,10 +4760,107 @@ export function evaluateTacAtTime(
       camTarget = mid;
       break;
     }
+    case 'ORBIT_360': {
+      // Pure world-space 360 orbit around stationary primaryId (never inherits unit yaw)
+      const span = 6.2;
+      const distForHeight = Math.max(9.0, (span * 0.52) / tanHalfV);
+      const distForWidth = (span * 0.65) / tanHalfH;
+      const dist = Math.max(distForHeight, distForWidth);
+      const degPerSec = activeCam.speed ?? 36;
+      const orbitAng = ((scriptT - activeCam.t) * degPerSec * Math.PI) / 180;
+      camPos = {
+        x: fA.x + Math.sin(orbitAng) * dist,
+        y: fA.y + Math.max(2.8, dist * 0.28),
+        z: fA.z + Math.cos(orbitAng) * dist,
+      };
+      camTarget = fA;
+      break;
+    }
+    case 'MISSILE_CAM': {
+      // Attach tight behind the active projectile fired by primaryId, holding 0.25s flash+shake on impact
+      const launcherId = activeCam.primaryId;
+      const activeProj =
+        projectiles.find((p) => !launcherId || p.attackerId === launcherId) ?? projectiles[0];
+      if (activeProj) {
+        const pd = activeProj.dir;
+        camPos = {
+          x: activeProj.pos.x - pd.x * 2.8,
+          y: activeProj.pos.y - pd.y * 2.8 + 0.72,
+          z: activeProj.pos.z - pd.z * 2.8,
+        };
+        camTarget = {
+          x: activeProj.pos.x + pd.x * 8.5,
+          y: activeProj.pos.y + pd.y * 8.5,
+          z: activeProj.pos.z + pd.z * 8.5,
+        };
+      } else {
+        let heldImp: TacDerivedImpact | null = null;
+        for (let i = timeline.derivedImpacts.length - 1; i >= 0; i--) {
+          const imp = timeline.derivedImpacts[i];
+          if (launcherId && imp.attackerId !== launcherId) continue;
+          const post = t - imp.tImpact;
+          if (post >= 0 && post <= 0.25) {
+            heldImp = imp;
+            break;
+          }
+        }
+        if (heldImp) {
+          const dx = heldImp.impactPos.x - heldImp.launchPos.x;
+          const dy = heldImp.impactPos.y - heldImp.launchPos.y;
+          const dz = heldImp.impactPos.z - heldImp.launchPos.z;
+          const dLen = Math.max(1e-4, Math.hypot(dx, dy, dz));
+          const ux = dx / dLen;
+          const uy = dy / dLen;
+          const uz = dz / dLen;
+          const post = t - heldImp.tImpact;
+          const jAmp = Math.max(0, 1 - post / 0.25) * 0.42;
+          camPos = {
+            x: heldImp.impactPos.x - ux * 4.2 + Math.sin(scriptT * 53) * jAmp,
+            y: heldImp.impactPos.y - uy * 4.2 + 1.85 + Math.cos(scriptT * 47) * jAmp,
+            z: heldImp.impactPos.z - uz * 4.2 + Math.sin(scriptT * 41) * jAmp,
+          };
+          camTarget = heldImp.impactPos;
+        } else {
+          // Fallback before launch: tight shoulder view behind launcher toward target
+          const dir = uB ? dirABHoriz : fwdA;
+          camPos = {
+            x: fA.x - dir.x * 4.8,
+            y: fA.y + 1.85,
+            z: fA.z - dir.z * 4.8,
+          };
+          camTarget = {
+            x: fA.x + dir.x * 10,
+            y: fA.y + 0.5,
+            z: fA.z + dir.z * 10,
+          };
+        }
+      }
+      break;
+    }
+    case 'MAP_ZOOM': {
+      // Smoothly pull camera vertically up to flat top-down tactical map view
+      const targetHeight = Math.max(30, activeCam.height ?? 160);
+      const startHeight = Math.max(18, targetHeight * 0.26);
+      const zoomU = Math.max(0, Math.min(1, (scriptT - activeCam.t) / 1.25));
+      const easeU = 1 - Math.pow(1 - zoomU, 3);
+      const alt = startHeight + (targetHeight - startHeight) * easeU;
+      camPos = { x: fA.x, y: fA.y + alt, z: fA.z + Math.max(0.05, alt * 0.012) };
+      camTarget = { x: fA.x, y: fA.y, z: fA.z };
+      break;
+    }
   }
 
-  // Apply 0.06s hitstop + 0.45s decaying punch-in/shake pulse on major impacts & secondary ground crashes
-  if (hasRecentMajor || hasRecentCrash) {
+  // Lightweight deterministic handheld jitter while BODYCAM filter is active
+  if (activeFilter?.mode === 'BODYCAM') {
+    const jx = Math.sin(scriptT * 11.7) * 0.08 + Math.sin(scriptT * 23.3) * 0.035;
+    const jy = Math.cos(scriptT * 13.1) * 0.09 + Math.sin(scriptT * 19.7) * 0.03;
+    const jz = Math.sin(scriptT * 9.3) * 0.06;
+    camPos = { x: camPos.x + jx, y: camPos.y + jy, z: camPos.z + jz };
+    camTarget = { x: camTarget.x + jx * 0.45, y: camTarget.y + jy * 0.45, z: camTarget.z + jz * 0.45 };
+  }
+
+  // Apply 0.06s hitstop + 0.45s decaying punch-in/shake pulse on major impacts, crashes & DROP_IN slams
+  if (hasRecentMajor || hasRecentCrash || hasRecentDrop) {
     const toTgtX = camTarget.x - camPos.x;
     const toTgtY = camTarget.y - camPos.y;
     const toTgtZ = camTarget.z - camPos.z;
@@ -3331,6 +4880,39 @@ export function evaluateTacAtTime(
     }
   }
 
+  // Keep CHASE and FLYBY cameras safely outside unit, fence, pole, and watchtower bounding radii
+  if (activeCam.preset === 'CHASE' || activeCam.preset === 'FLYBY') {
+    for (const u of unitList) {
+      const idOrAsset = `${u.asset} ${u.id}`.toLowerCase();
+      let boundR = 3.6;
+      let boundH = 3.2;
+      if (/(tower|mast|floodlight|crane|antenna|pole|light)/.test(idOrAsset)) {
+        boundR = 4.6;
+        boundH = 8.5;
+      } else if (/(shelter|hangar|building|radome|casemate|bunker|has)/.test(idOrAsset)) {
+        boundR = 5.4;
+        boundH = 6.2;
+      } else if (/(fence|wall|barrier|gate|container|hesco|sandbag)/.test(idOrAsset)) {
+        boundR = 4.2;
+        boundH = 4.2;
+      }
+      const dx = camPos.x - u.pos.x;
+      const dz = camPos.z - u.pos.z;
+      const distH = Math.hypot(dx, dz);
+      const minR = boundR + 1.0;
+      const topY = u.pos.y + boundH + 1.2;
+      if (distH < minR && camPos.y < topY) {
+        if (distH > 1e-3) {
+          camPos.x = u.pos.x + (dx / distH) * minR;
+          camPos.z = u.pos.z + (dz / distH) * minR;
+        } else {
+          camPos.x = u.pos.x + minR;
+        }
+        camPos.y = Math.max(camPos.y, Math.min(topY, u.pos.y + Math.max(4.4, boundH * 0.75)));
+      }
+    }
+  }
+
   // Always keep camera >= groundY + 1.8 so dunes never clip the lens
   const camGround = sampleGroundHeight(timeline.terrain, camPos.x, camPos.z);
   camPos.y = Math.max(camGround + 1.8, camPos.y);
@@ -3341,8 +4923,28 @@ export function evaluateTacAtTime(
 
   const punchFov = Math.max(18, activeCam.fov - majorPulse * 2.2);
 
+  const missileImpactHold =
+    activeCam.preset === 'MISSILE_CAM' &&
+    timeline.derivedImpacts.some(
+      (imp) =>
+        (!activeCam.primaryId || imp.attackerId === activeCam.primaryId) &&
+        t >= imp.tImpact &&
+        t <= imp.tImpact + 0.25,
+    );
+  const missileFlash = missileImpactHold
+    ? (() => {
+        const hit = timeline.derivedImpacts.find(
+          (imp) =>
+            (!activeCam.primaryId || imp.attackerId === activeCam.primaryId) &&
+            t >= imp.tImpact &&
+            t <= imp.tImpact + 0.25,
+        )!;
+        return Math.max(0, 0.58 * (1 - (t - hit.tImpact) / 0.25));
+      })()
+    : 0;
+
   return {
-    t,
+    t: scriptT,
     sceneId: timeline.sceneId,
     durationSec: timeline.durationSec,
     mood: timeline.mood,
@@ -3364,6 +4966,11 @@ export function evaluateTacAtTime(
     splashes,
     activeRadar,
     activeLensSmear,
+    activeVoxMap,
+    activeFilter,
+    activeXray,
+    activeHudStat,
+    timeScale,
     activeCallouts,
     activeLocks,
     camera: {
@@ -3373,7 +4980,10 @@ export function evaluateTacAtTime(
       fov: punchFov,
       targetLabel,
       shake: impFb.shake,
-      flashAlpha: activeCam.preset === 'IMPACT_SHAKE' || hasRecentCrash || hasRecentMajor ? impFb.flashAlpha : 0,
+      flashAlpha:
+        activeCam.preset === 'IMPACT_SHAKE' || hasRecentCrash || hasRecentMajor || missileImpactHold
+          ? Math.max(impFb.flashAlpha, missileFlash)
+          : 0,
       hitstopActive,
       gun: activeCam.gun,
     },
@@ -3386,11 +4996,24 @@ export function evaluateTacAtTime(
 
 export interface TacSfxCue {
   t: number;
-  type: 'fire' | 'impact' | 'explode' | 'crash';
+  type:
+    | 'drop_in'
+    | 'callout'
+    | 'lock'
+    | 'fire'
+    | 'impact'
+    | 'explode'
+    | 'crash'
+    | 'filter'
+    | 'xray';
   actorId: string;
   targetId?: string;
   weapon?: string;
   damage?: number;
+  dur?: number;
+  text?: string;
+  mode?: string;
+  slow?: number;
   pos: Vec3;
 }
 
@@ -3398,6 +5021,50 @@ export function buildTacSfxCuesJson(timeline: CompiledTacTimeline): string {
   const cues: TacSfxCue[] = [];
   const round2 = (n: number) => Math.round(n * 100) / 100;
   const roundVec = (v: Vec3): Vec3 => ({ x: round2(v.x), y: round2(v.y), z: round2(v.z) });
+  const unitPosAt = (id: string | undefined): Vec3 => {
+    if (!id) return { x: 0, y: 0, z: 0 };
+    const sp = timeline.spawnMap[id];
+    if (!sp) return { x: 0, y: 0, z: 0 };
+    return roundVec({
+      x: sp.pos.x,
+      y: sp.pos.y + sampleGroundHeight(timeline.terrain, sp.pos.x, sp.pos.z),
+      z: sp.pos.z,
+    });
+  };
+
+  for (const ord of timeline.orders) {
+    if (ord.kind === 'DROP_IN') {
+      cues.push({
+        t: round2(ord.t),
+        type: 'drop_in',
+        actorId: ord.actorId,
+        dur: ord.dur ?? 0.6,
+        pos: unitPosAt(ord.actorId),
+      });
+    }
+  }
+
+  for (const co of timeline.callouts) {
+    cues.push({
+      t: round2(co.t),
+      type: 'callout',
+      actorId: co.unitId,
+      text: co.text,
+      dur: round2(co.dur),
+      pos: unitPosAt(co.unitId),
+    });
+  }
+
+  for (const lk of timeline.locks) {
+    cues.push({
+      t: round2(lk.t),
+      type: 'lock',
+      actorId: lk.targetId,
+      targetId: lk.targetId,
+      dur: round2(lk.dur),
+      pos: unitPosAt(lk.targetId),
+    });
+  }
 
   for (const imp of timeline.derivedImpacts) {
     cues.push({
@@ -3435,6 +5102,28 @@ export function buildTacSfxCuesJson(timeline: CompiledTacTimeline): string {
         pos: roundVec(meta.crashGroundPos),
       });
     }
+  }
+
+  for (const flt of timeline.filters) {
+    cues.push({
+      t: round2(flt.t),
+      type: 'filter',
+      actorId: 'CAMERA',
+      mode: flt.mode,
+      dur: flt.dur !== undefined ? round2(flt.dur) : undefined,
+      pos: { x: 0, y: 0, z: 0 },
+    });
+  }
+
+  for (const xr of timeline.xrays) {
+    cues.push({
+      t: round2(xr.t),
+      type: 'xray',
+      actorId: xr.actorId,
+      dur: round2(xr.dur),
+      slow: xr.slow,
+      pos: unitPosAt(xr.actorId),
+    });
   }
 
   cues.sort((a, b) => a.t - b.t || a.type.localeCompare(b.type));

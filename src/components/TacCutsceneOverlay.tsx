@@ -1,5 +1,86 @@
 import React, { useEffect, useRef } from 'react';
-import type { EvaluatedTacLensSmear, EvaluatedTacRadar } from '../sim/tacDslCompiler';
+import type {
+  EvaluatedTacHudStat,
+  EvaluatedTacLensSmear,
+  EvaluatedTacRadar,
+  EvaluatedTacVoxMap,
+  TacCalloutSize,
+  TacFilterMode,
+} from '../sim/tacDslCompiler';
+import { renderVoxAutoMap } from '../sim/voxMaps';
+
+export function getFlirFilterForMood(mood: string): string {
+  switch (mood) {
+    case 'night_tracer':
+      return 'grayscale(1) contrast(1.38) brightness(1.02)';
+    case 'golden_dusk':
+      return 'grayscale(1) contrast(1.16) brightness(0.76)';
+    case 'daylight_desert':
+      return 'grayscale(1) contrast(1.14) brightness(0.68)';
+    default:
+      return 'grayscale(1) contrast(1.18) brightness(0.82)';
+  }
+}
+
+export function getFilterCssForMode(
+  filterMode: TacFilterMode | 'LEGACY_FLIR' | null,
+  mood: string,
+): string {
+  switch (filterMode) {
+    case 'NVG':
+      return 'grayscale(1) sepia(1) hue-rotate(78deg) saturate(3.2) contrast(1.24) brightness(0.96)';
+    case 'FLIR_WHITE':
+    case 'LEGACY_FLIR':
+      return getFlirFilterForMood(mood);
+    case 'FLIR_BLACK':
+      return `${getFlirFilterForMood(mood)} invert(1)`;
+    case 'BODYCAM':
+      return 'contrast(1.08) saturate(0.88)';
+    default:
+      return '';
+  }
+}
+
+const CALLOUT_SIZE_STYLE: Record<
+  TacCalloutSize,
+  {
+    fontPx: number;
+    padX: number;
+    height: number;
+    maxW: number;
+    leftBar: number;
+    cls: string;
+    textCls: string;
+  }
+> = {
+  sm: {
+    fontPx: 6.5,
+    padX: 5,
+    height: 13,
+    maxW: 108,
+    leftBar: 2,
+    cls: 'max-w-[108px] border-l-[2px] px-[5px] py-[2px]',
+    textCls: 'text-[6.5px]',
+  },
+  md: {
+    fontPx: 7.5,
+    padX: 6,
+    height: 15,
+    maxW: 126,
+    leftBar: 2.2,
+    cls: 'max-w-[126px] border-l-[2px] px-[6px] py-[2.5px]',
+    textCls: 'text-[7.5px]',
+  },
+  lg: {
+    fontPx: 10,
+    padX: 8,
+    height: 20,
+    maxW: 168,
+    leftBar: 3,
+    cls: 'max-w-[168px] border-l-[3px] px-2 py-1',
+    textCls: 'text-[10px]',
+  },
+};
 
 export interface ProjectedTacCallout {
   id: string;
@@ -7,6 +88,7 @@ export interface ProjectedTacCallout {
   xPct: number;
   yPct: number;
   opacity: number;
+  size?: TacCalloutSize;
 }
 
 export interface ProjectedTacLockOn {
@@ -17,11 +99,29 @@ export interface ProjectedTacLockOn {
   opacity: number;
 }
 
+export interface ProjectedTacMapMarker {
+  id: string;
+  team: 'blue' | 'red' | 'prop';
+  xPct: number;
+  yPct: number;
+  pulse: number;
+}
+
 export interface TacOverlaySnapshot {
   isFlir: boolean;
   flirGun: string;
+  flirFilter?: string;
+  filterMode?: Exclude<TacFilterMode, 'NONE'> | null;
+  filterCss?: string;
+  hudAlt?: number;
+  hudRng?: number;
+  isMapZoom?: boolean;
+  mapMarkers?: ProjectedTacMapMarker[];
+  xrayActive?: boolean;
+  hudStat?: EvaluatedTacHudStat | null;
   radar: EvaluatedTacRadar | null;
   lensSmear: EvaluatedTacLensSmear | null;
+  voxMap: EvaluatedTacVoxMap | null;
   callouts: ProjectedTacCallout[];
   locks: ProjectedTacLockOn[];
 }
@@ -29,8 +129,18 @@ export interface TacOverlaySnapshot {
 export const EMPTY_TAC_OVERLAY: TacOverlaySnapshot = {
   isFlir: false,
   flirGun: '105MM',
+  flirFilter: '',
+  filterMode: null,
+  filterCss: '',
+  hudAlt: 0,
+  hudRng: 0,
+  isMapZoom: false,
+  mapMarkers: [],
+  xrayActive: false,
+  hudStat: null,
   radar: null,
   lensSmear: null,
+  voxMap: null,
   callouts: [],
   locks: [],
 };
@@ -248,11 +358,91 @@ export function drawTacOverlaysToCanvas(
   height: number,
   snapshot: TacOverlaySnapshot,
 ): void {
-  const { isFlir, flirGun, radar, lensSmear, callouts, locks } = snapshot;
+  const {
+    isFlir,
+    flirGun,
+    filterMode,
+    hudAlt = 0,
+    hudRng = 0,
+    isMapZoom,
+    mapMarkers = [],
+    hudStat = null,
+    radar,
+    lensSmear,
+    voxMap,
+    callouts,
+    locks,
+  } = snapshot;
   const s = width / 360; // scale cleanly from 9:16 design base to 720x1280 or any resolution
+  const isThermalHud = isFlir || filterMode === 'FLIR_WHITE' || filterMode === 'FLIR_BLACK';
+  const thermalBlack = filterMode === 'FLIR_BLACK';
 
-  // 1) FLIR / EO-IR Thermal HUD overlay
-  if (isFlir) {
+  // 0) Optional editorial VOX_MAP tactical route overlay
+  if (voxMap && voxMap.opacity > 0.01) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, voxMap.opacity));
+    renderVoxAutoMap(ctx, width, height, voxMap.spec, voxMap.age, voxMap.dur);
+    ctx.restore();
+  }
+
+  // 0b) NVG phosphor-green bloom, circular vignette, and subtle deterministic grain
+  if (filterMode === 'NVG') {
+    ctx.save();
+    const nvVig = ctx.createRadialGradient(
+      width * 0.5,
+      height * 0.5,
+      Math.min(width, height) * 0.24,
+      width * 0.5,
+      height * 0.5,
+      Math.max(width, height) * 0.58,
+    );
+    nvVig.addColorStop(0.0, 'rgba(74, 222, 128, 0.12)');
+    nvVig.addColorStop(0.65, 'rgba(16, 185, 129, 0.05)');
+    nvVig.addColorStop(1.0, 'rgba(0, 12, 4, 0.88)');
+    ctx.fillStyle = nvVig;
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.fillStyle = 'rgba(187, 247, 208, 0.08)';
+    for (let i = 0; i < 90; i++) {
+      const gx = (((Math.sin(i * 12.9898 + hudRng * 0.37) * 43758.5453) % 1) + 1) % 1;
+      const gy = (((Math.sin(i * 78.233 + hudAlt * 0.53) * 24634.6345) % 1) + 1) % 1;
+      ctx.fillRect(gx * width, gy * height, 1.8 * s, 1.8 * s);
+    }
+    ctx.restore();
+  }
+
+  // 0c) BODYCAM subtle edge chromatic aberration + wide soft vignette
+  if (filterMode === 'BODYCAM') {
+    ctx.save();
+    const leftFringe = ctx.createLinearGradient(0, 0, width * 0.07, 0);
+    leftFringe.addColorStop(0, 'rgba(239, 68, 68, 0.22)');
+    leftFringe.addColorStop(1, 'rgba(239, 68, 68, 0)');
+    ctx.fillStyle = leftFringe;
+    ctx.fillRect(0, 0, width * 0.07, height);
+
+    const rightFringe = ctx.createLinearGradient(width * 0.93, 0, width, 0);
+    rightFringe.addColorStop(0, 'rgba(34, 211, 238, 0)');
+    rightFringe.addColorStop(1, 'rgba(34, 211, 238, 0.22)');
+    ctx.fillStyle = rightFringe;
+    ctx.fillRect(width * 0.93, 0, width * 0.07, height);
+
+    const bcVig = ctx.createRadialGradient(
+      width * 0.5,
+      height * 0.5,
+      Math.min(width, height) * 0.36,
+      width * 0.5,
+      height * 0.5,
+      Math.max(width, height) * 0.72,
+    );
+    bcVig.addColorStop(0, 'rgba(0,0,0,0)');
+    bcVig.addColorStop(1, 'rgba(0,0,0,0.44)');
+    ctx.fillStyle = bcVig;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  }
+
+  // 1) FLIR / EO-IR Thermal HUD overlay (supports FLIR, FLIR_WHITE, FLIR_BLACK)
+  if (isThermalHud) {
     ctx.save();
     // Vignette edge frame
     const vig = ctx.createRadialGradient(
@@ -276,14 +466,25 @@ export function drawTacOverlaysToCanvas(
 
     ctx.textBaseline = 'top';
     ctx.textAlign = 'left';
-    ctx.fillText('IR WHT / FOV NAR', 12 * s, 12 * s);
+    ctx.fillStyle = thermalBlack ? 'rgba(20, 20, 20, 0.92)' : 'rgba(255, 255, 255, 0.92)';
+    ctx.fillText(
+      thermalBlack ? 'IR BLK / FOV NAR' : 'IR WHT / FOV NAR',
+      12 * s,
+      12 * s,
+    );
 
     ctx.textAlign = 'right';
     ctx.fillText('TRK AREA', width - 12 * s, 12 * s);
 
     ctx.textBaseline = 'bottom';
     ctx.textAlign = 'left';
-    ctx.fillText(`GUN ${flirGun}`, 12 * s, height - 12 * s);
+    ctx.fillText(
+      filterMode === 'FLIR_WHITE' || filterMode === 'FLIR_BLACK'
+        ? `ALT ${Math.round(hudAlt)}M  RNG ${Math.round(hudRng)}M`
+        : `GUN ${flirGun}`,
+      12 * s,
+      height - 12 * s,
+    );
 
     // Center targeting reticle brackets + crosshair
     ctx.shadowBlur = 0;
@@ -344,14 +545,16 @@ export function drawTacOverlaysToCanvas(
   // 3) Amber-Bar Callout Pills
   for (let i = 0; i < callouts.length; i++) {
     const co = callouts[i];
+    const sz = CALLOUT_SIZE_STYLE[co.size ?? 'md'];
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, co.opacity));
     const label = co.text.toUpperCase();
-    ctx.font = `800 ${(10 * s).toFixed(1)}px ui-sans-serif, system-ui, sans-serif`;
-    const padX = 8 * s;
-    const maxW = 168 * s;
-    const pw = Math.min(maxW, ctx.measureText(label).width + padX * 2 + 3 * s);
-    const ph = 20 * s;
+    ctx.font = `800 ${(sz.fontPx * s).toFixed(1)}px ui-sans-serif, system-ui, sans-serif`;
+    const padX = sz.padX * s;
+    const barW = sz.leftBar * s;
+    const maxW = sz.maxW * s;
+    const pw = Math.min(maxW, ctx.measureText(label).width + padX * 2 + barW);
+    const ph = sz.height * s;
     const px = (co.xPct / 100) * width;
     const py = (co.yPct / 100) * height - ph * 0.5;
 
@@ -361,12 +564,12 @@ export function drawTacOverlaysToCanvas(
     ctx.lineWidth = Math.max(1, 1 * s);
     ctx.strokeRect(px, py, pw, ph);
     ctx.fillStyle = '#f5b82e';
-    ctx.fillRect(px, py, 3 * s, ph);
+    ctx.fillRect(px, py, barW, ph);
 
     ctx.fillStyle = '#ffffff';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(label, px + 3 * s + padX, py + ph * 0.5, pw - padX * 2 - 3 * s);
+    ctx.fillText(label, px + barW + padX, py + ph * 0.5, pw - padX * 2 - barW);
     ctx.restore();
   }
 
@@ -407,6 +610,68 @@ export function drawTacOverlaysToCanvas(
     ctx.restore();
   }
 
+  // 4b) Pulsing Blue/Red MAP_ZOOM Tactical Markers
+  if (isMapZoom && mapMarkers.length > 0) {
+    for (let i = 0; i < mapMarkers.length; i++) {
+      const mk = mapMarkers[i];
+      const mx = (mk.xPct / 100) * width;
+      const my = (mk.yPct / 100) * height;
+      const color = mk.team === 'red' ? '#ef4444' : mk.team === 'blue' ? '#38bdf8' : '#cbd5e1';
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = 0.35 + (1 - mk.pulse) * 0.45;
+      ctx.lineWidth = Math.max(1.2, 1.5 * s);
+      ctx.beginPath();
+      ctx.arc(mx, my, (6 + mk.pulse * 12) * s, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.globalAlpha = 0.96;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(mx, my, 4.2 * s, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.font = `bold ${(8.5 * s).toFixed(1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(mk.id.toUpperCase(), mx + 8 * s, my);
+      ctx.restore();
+    }
+  }
+
+  // 4c) Compact HUD_STAT Live Counter Badge (top-left 9:16 safe zone)
+  if (hudStat) {
+    const valStr = `${hudStat.prefix}${Math.round(hudStat.displayValue).toLocaleString()}${hudStat.suffix}`;
+    const bx = Math.round(width * 0.055);
+    const by = Math.round(height * 0.095);
+    const padX = Math.max(8, 9 * s);
+    const padY = Math.max(5, 5.5 * s);
+    ctx.save();
+    ctx.font = `bold ${(7.5 * s).toFixed(1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    const lblW = ctx.measureText(hudStat.label.toUpperCase()).width;
+    ctx.font = `bold ${(14 * s).toFixed(1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    const valW = ctx.measureText(valStr).width;
+    const bw = Math.max(lblW, valW) + padX * 2 + 4 * s;
+    const bh = 27 * s + padY * 1.4;
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.84)';
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(bx, by, Math.max(2, 3 * s), bh);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+    ctx.lineWidth = Math.max(1, s);
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `bold ${(7.5 * s).toFixed(1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.fillText(hudStat.label.toUpperCase(), bx + padX + 3 * s, by + padY);
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = `bold ${(14 * s).toFixed(1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.fillText(valStr, bx + padX + 3 * s, by + padY + 10.5 * s);
+    ctx.restore();
+  }
+
   // 5) Dripping brown + blue wet LENS_SMEAR splatters
   if (lensSmear) {
     drawLensSmearToCanvas(ctx, width, height, lensSmear);
@@ -416,7 +681,24 @@ export function drawTacOverlaysToCanvas(
 export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot }) => {
   const radarCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const smearCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const { isFlir, flirGun, radar, lensSmear, callouts, locks } = snapshot;
+  const voxCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const {
+    isFlir,
+    flirGun,
+    filterMode,
+    hudAlt = 0,
+    hudRng = 0,
+    isMapZoom,
+    mapMarkers = [],
+    hudStat = null,
+    radar,
+    lensSmear,
+    voxMap,
+    callouts,
+    locks,
+  } = snapshot;
+  const isThermalHud = isFlir || filterMode === 'FLIR_WHITE' || filterMode === 'FLIR_BLACK';
+  const thermalBlack = filterMode === 'FLIR_BLACK';
 
   // Live GMTI radar canvas
   useEffect(() => {
@@ -453,16 +735,77 @@ export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot
     drawLensSmearToCanvas(ctx, w, h, lensSmear);
   }, [lensSmear]);
 
-  if (!isFlir && !radar && !lensSmear && callouts.length === 0 && locks.length === 0) return null;
+  // Live VOX_MAP editorial route canvas
+  useEffect(() => {
+    const canvas = voxCanvasRef.current;
+    if (!canvas || !voxMap) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = 360;
+    const h = 640;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    ctx.clearRect(0, 0, w, h);
+    renderVoxAutoMap(ctx, w, h, voxMap.spec, voxMap.age, voxMap.dur);
+  }, [voxMap]);
+
+  if (
+    !isThermalHud &&
+    filterMode !== 'NVG' &&
+    filterMode !== 'BODYCAM' &&
+    !(isMapZoom && mapMarkers.length > 0) &&
+    !radar &&
+    !lensSmear &&
+    !voxMap &&
+    callouts.length === 0 &&
+    locks.length === 0
+  ) {
+    return null;
+  }
 
   return (
     <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
+      {/* 0) Optional editorial VOX_MAP tactical route overlay */}
+      {voxMap && (
+        <canvas
+          ref={voxCanvasRef}
+          className="absolute inset-0 w-full h-full"
+          style={{ opacity: voxMap.opacity }}
+        />
+      )}
+      {/* 0b) NVG phosphor-green bloom & circular vignette */}
+      {filterMode === 'NVG' && (
+        <div
+          className="absolute inset-0"
+          style={{
+            background:
+              'radial-gradient(circle at center, rgba(74,222,128,0.12) 0%, rgba(16,185,129,0.06) 55%, rgba(0,12,4,0.88) 100%)',
+          }}
+        />
+      )}
+      {/* 0c) BODYCAM subtle edge chromatic aberration + wide soft vignette */}
+      {filterMode === 'BODYCAM' && (
+        <div
+          className="absolute inset-0"
+          style={{
+            boxShadow:
+              'inset 14px 0 22px rgba(239,68,68,0.18), inset -14px 0 22px rgba(34,211,238,0.18), inset 0 0 64px rgba(0,0,0,0.45)',
+          }}
+        />
+      )}
       {/* 1) FLIR / EO-IR Thermal HUD Overlay */}
-      {isFlir && (
-        <div className="absolute inset-0 text-white/90 font-mono select-none">
+      {isThermalHud && (
+        <div
+          className={`absolute inset-0 font-mono select-none ${
+            thermalBlack ? 'text-slate-900/90' : 'text-white/90'
+          }`}
+        >
           <div className="absolute inset-0 shadow-[inset_0_0_52px_rgba(0,0,0,0.65)]" />
           <div className="absolute top-3 left-3 text-[11px] font-bold tracking-widest drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]">
-            IR WHT / FOV NAR
+            {thermalBlack ? 'IR BLK / FOV NAR' : 'IR WHT / FOV NAR'}
           </div>
           <div className="absolute top-3 right-3 text-[11px] font-bold tracking-widest drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]">
             TRK AREA
@@ -476,7 +819,9 @@ export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot
             <span className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 h-4 w-[1.5px] bg-white/85" />
           </div>
           <div className="absolute bottom-3 left-3 text-[11px] font-bold tracking-widest drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]">
-            GUN {flirGun}
+            {filterMode === 'FLIR_WHITE' || filterMode === 'FLIR_BLACK'
+              ? `ALT ${Math.round(hudAlt)}M  RNG ${Math.round(hudRng)}M`
+              : `GUN ${flirGun}`}
           </div>
         </div>
       )}
@@ -498,21 +843,24 @@ export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot
       )}
 
       {/* 3) Amber-Bar Callout Pill System */}
-      {callouts.map((co) => (
-        <div
-          key={co.id}
-          className="absolute -translate-y-1/2 max-w-[168px] bg-slate-950/85 border border-white/15 border-l-[3px] border-l-[#f5b82e] px-2 py-1 shadow-lg"
-          style={{
-            left: `${co.xPct.toFixed(1)}%`,
-            top: `${co.yPct.toFixed(1)}%`,
-            opacity: co.opacity,
-          }}
-        >
-          <span className="block truncate font-sans text-[10px] font-extrabold tracking-wider text-white uppercase leading-tight">
-            {co.text}
-          </span>
-        </div>
-      ))}
+      {callouts.map((co) => {
+        const sz = CALLOUT_SIZE_STYLE[co.size ?? 'md'];
+        return (
+          <div
+            key={co.id}
+            className={`absolute -translate-y-1/2 bg-slate-950/85 border border-white/15 border-l-[#f5b82e] shadow-lg ${sz.cls}`}
+            style={{
+              left: `${co.xPct.toFixed(1)}%`,
+              top: `${co.yPct.toFixed(1)}%`,
+              opacity: co.opacity,
+            }}
+          >
+            <span className={`block truncate font-sans font-extrabold tracking-wider text-white uppercase leading-tight ${sz.textCls}`}>
+              {co.text}
+            </span>
+          </div>
+        );
+      })}
 
       {/* 4) Opt-In Timed LOCK Reticle */}
       {locks.map((lk) => (
@@ -534,6 +882,54 @@ export const TacCutsceneOverlay: React.FC<TacCutsceneOverlayProps> = ({ snapshot
           </span>
         </div>
       ))}
+
+      {/* 4b) Pulsing Blue/Red MAP_ZOOM Tactical Markers */}
+      {isMapZoom &&
+        mapMarkers.map((mk) => {
+          const isRed = mk.team === 'red';
+          const isBlue = mk.team === 'blue';
+          const dotCls = isRed
+            ? 'bg-red-500 border-red-200'
+            : isBlue
+              ? 'bg-sky-400 border-sky-100'
+              : 'bg-slate-300 border-white';
+          return (
+            <div
+              key={mk.id}
+              className="absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1 select-none"
+              style={{ left: `${mk.xPct.toFixed(1)}%`, top: `${mk.yPct.toFixed(1)}%` }}
+            >
+              <span className="relative flex h-3.5 w-3.5 items-center justify-center">
+                <span
+                  className={`absolute inline-flex rounded-full border ${dotCls}`}
+                  style={{
+                    width: `${(10 + mk.pulse * 14).toFixed(1)}px`,
+                    height: `${(10 + mk.pulse * 14).toFixed(1)}px`,
+                    opacity: Math.max(0, 0.75 - mk.pulse * 0.7),
+                  }}
+                />
+                <span className={`relative inline-flex h-2.5 w-2.5 rounded-full border ${dotCls}`} />
+              </span>
+              <span className="px-1 py-0.5 rounded bg-slate-950/80 font-mono text-[8.5px] font-bold text-slate-100 uppercase leading-none">
+                {mk.id}
+              </span>
+            </div>
+          );
+        })}
+
+      {/* 4c) Compact HUD_STAT Live Counter Badge (9:16 top-left safe zone) */}
+      {hudStat && (
+        <div
+          className="absolute left-[5.5%] top-[9.5%] border-l-[3px] border-sky-400 bg-slate-950/85 border border-sky-400/40 px-2.5 py-1.5 font-mono shadow-lg select-none"
+        >
+          <div className="text-[7.5px] font-bold tracking-widest text-slate-400 uppercase leading-none">
+            {hudStat.label}
+          </div>
+          <div className="mt-0.5 text-[15px] font-bold text-slate-50 tabular-nums leading-none">
+            {`${hudStat.prefix}${Math.round(hudStat.displayValue).toLocaleString()}${hudStat.suffix}`}
+          </div>
+        </div>
+      )}
 
       {/* 5) Wet brown + blue LENS_SMEAR glass splatters */}
       {lensSmear && (

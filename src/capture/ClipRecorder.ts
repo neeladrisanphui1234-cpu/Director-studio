@@ -28,6 +28,8 @@ export interface DeterministicRecordOptions {
   stepAndRenderFrame: (fixedDt: number) => StepTelemetrySnapshot;
   totalFrames?: number;
   fps?: number;
+  videoBitsPerSecond?: number;
+  onWarning?: (warning: string) => void;
   shouldStop?: () => boolean;
   onProgress?: (progress: number, frameIdx: number, totalFrames: number) => void;
 }
@@ -52,78 +54,108 @@ interface SelectedEncoderConfig {
   container: 'mp4' | 'webm';
   codecString: string;
   muxerCodec: 'avc' | 'V_VP9' | 'V_VP8';
+  bitrate: number;
+  warning?: string;
 }
 
 async function selectSupportedEncoderConfig(
   width: number,
   height: number,
-  fps: number
+  fps: number,
+  requestedBitrate: number,
 ): Promise<SelectedEncoderConfig | null> {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     return null;
   }
 
+  // Include Level 5.0/5.1 profiles required for 1080x1920 @ 60fps on hardware encoders
   const avcCandidates = [
-    'avc1.42E01F',
-    'avc1.42E02A',
-    'avc1.4D002A',
-    'avc1.64002A',
-    'avc1.42002A',
+    'avc1.640033',
+    'avc1.4D0033',
     'avc1.640032',
+    'avc1.64002A',
+    'avc1.4D002A',
+    'avc1.42E02A',
+    'avc1.42002A',
+    'avc1.42E01F',
   ];
 
-  for (const codecString of avcCandidates) {
-    try {
-      const support = await VideoEncoder.isConfigSupported({
-        codec: codecString,
-        width,
-        height,
-        bitrate: 10_000_000,
-        framerate: fps,
-        hardwareAcceleration: 'prefer-hardware',
-      });
-      if (support.supported) {
-        return { container: 'mp4', codecString, muxerCodec: 'avc' };
+  const bitratesToTry =
+    requestedBitrate > 8_000_000 ? [requestedBitrate, 8_000_000] : [requestedBitrate];
+
+  for (let bIdx = 0; bIdx < bitratesToTry.length; bIdx++) {
+    const bitrate = bitratesToTry[bIdx];
+    const fallbackNote =
+      bIdx > 0
+        ? `Encoder rejected ${Math.round(requestedBitrate / 1_000_000)} Mbps; fell back to ${Math.round(bitrate / 1_000_000)} Mbps`
+        : undefined;
+
+    for (const codecString of avcCandidates) {
+      try {
+        const support = await VideoEncoder.isConfigSupported({
+          codec: codecString,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+          hardwareAcceleration: 'prefer-hardware',
+        });
+        if (support.supported) {
+          return { container: 'mp4', codecString, muxerCodec: 'avc', bitrate, warning: fallbackNote };
+        }
+      } catch {
+        // try next candidate
       }
-    } catch {
-      // try next candidate
-    }
-    try {
-      const supportSw = await VideoEncoder.isConfigSupported({
-        codec: codecString,
-        width,
-        height,
-        bitrate: 10_000_000,
-        framerate: fps,
-      });
-      if (supportSw.supported) {
-        return { container: 'mp4', codecString, muxerCodec: 'avc' };
+      try {
+        const supportSw = await VideoEncoder.isConfigSupported({
+          codec: codecString,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+        });
+        if (supportSw.supported) {
+          return { container: 'mp4', codecString, muxerCodec: 'avc', bitrate, warning: fallbackNote };
+        }
+      } catch {
+        // try next candidate
       }
-    } catch {
-      // try next candidate
     }
   }
 
   const webmCandidates: Array<{ codecString: string; muxerCodec: 'V_VP9' | 'V_VP8' }> = [
-    { codecString: 'vp09.00.10.08', muxerCodec: 'V_VP9' },
     { codecString: 'vp09.00.41.08', muxerCodec: 'V_VP9' },
+    { codecString: 'vp09.00.10.08', muxerCodec: 'V_VP9' },
     { codecString: 'vp8', muxerCodec: 'V_VP8' },
   ];
 
-  for (const c of webmCandidates) {
-    try {
-      const support = await VideoEncoder.isConfigSupported({
-        codec: c.codecString,
-        width,
-        height,
-        bitrate: 9_000_000,
-        framerate: fps,
-      });
-      if (support.supported) {
-        return { container: 'webm', codecString: c.codecString, muxerCodec: c.muxerCodec };
+  for (let bIdx = 0; bIdx < bitratesToTry.length; bIdx++) {
+    const bitrate = bitratesToTry[bIdx];
+    const fallbackNote =
+      bIdx > 0
+        ? `Encoder rejected ${Math.round(requestedBitrate / 1_000_000)} Mbps; fell back to ${Math.round(bitrate / 1_000_000)} Mbps`
+        : undefined;
+    for (const c of webmCandidates) {
+      try {
+        const support = await VideoEncoder.isConfigSupported({
+          codec: c.codecString,
+          width,
+          height,
+          bitrate,
+          framerate: fps,
+        });
+        if (support.supported) {
+          return {
+            container: 'webm',
+            codecString: c.codecString,
+            muxerCodec: c.muxerCodec,
+            bitrate,
+            warning: fallbackNote,
+          };
+        }
+      } catch {
+        // continue
       }
-    } catch {
-      // continue
     }
   }
 
@@ -146,6 +178,8 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
     stepAndRenderFrame,
     totalFrames = 300,
     fps = 60,
+    videoBitsPerSecond,
+    onWarning,
     shouldStop,
     onProgress,
   } = options;
@@ -158,7 +192,13 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
   const promise = (async (): Promise<CapturedClip> => {
     const width = canvas.width;
     const height = canvas.height;
-    const config = await selectSupportedEncoderConfig(width, height, fps);
+    const requestedBitrate =
+      videoBitsPerSecond ?? (fps >= 60 || Math.max(width, height) >= 1920 ? 16_000_000 : 8_000_000);
+    const config = await selectSupportedEncoderConfig(width, height, fps, requestedBitrate);
+    if (config?.warning) {
+      console.warn(`[ClipRecorder] ${config.warning}`);
+      onWarning?.(config.warning);
+    }
 
     const buildTelemetry = (frames: TelemetryFrame[], cues: SfxCue[]): ClipTelemetry => ({
       version: '1.0',
@@ -187,9 +227,11 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
         autoCaptured,
         totalFrames,
         fps,
+        requestedBitrate,
         stepAndRenderFrame,
         buildTelemetry,
         onProgress,
+        onWarning,
         () => cancelled,
         shouldStop
       );
@@ -228,7 +270,7 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
         codec: config.codecString,
         width,
         height,
-        bitrate: 10_000_000,
+        bitrate: config.bitrate,
         framerate: fps,
         avc: { format: 'avc' },
       });
@@ -342,7 +384,7 @@ export function recordDeterministicClip(options: DeterministicRecordOptions): {
         codec: config.codecString,
         width,
         height,
-        bitrate: 9_000_000,
+        bitrate: config.bitrate,
         framerate: fps,
       });
 
@@ -446,9 +488,11 @@ async function fallbackMediaRecorderClip(
   autoCaptured: boolean,
   totalFrames: number,
   fps: number,
+  requestedBitrate: number,
   stepAndRenderFrame: (fixedDt: number) => StepTelemetrySnapshot,
   buildTelemetry: (frames: TelemetryFrame[], cues: SfxCue[]) => ClipTelemetry,
   onProgress?: (progress: number, frameIdx: number, totalFrames: number) => void,
+  onWarning?: (warning: string) => void,
   isCancelled?: () => boolean,
   shouldStop?: () => boolean
 ): Promise<CapturedClip> {
@@ -457,7 +501,19 @@ async function fallbackMediaRecorderClip(
     const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
       ? 'video/webm;codecs=vp9'
       : 'video/webm';
-    const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 8_000_000 });
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: requestedBitrate });
+    } catch {
+      const warnMsg = `MediaRecorder rejected ${Math.round(requestedBitrate / 1_000_000)} Mbps; fell back to 8 Mbps`;
+      console.warn(`[ClipRecorder] ${warnMsg}`);
+      onWarning?.(warnMsg);
+      try {
+        recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 8_000_000 });
+      } catch {
+        recorder = new MediaRecorder(stream, { mimeType });
+      }
+    }
     const chunks: BlobPart[] = [];
     const telemetryFrames: TelemetryFrame[] = [];
     const sfxCues: SfxCue[] = [];

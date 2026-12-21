@@ -30,6 +30,7 @@ export const DEFAULT_LINGERING_SMOKE_SEC = 4.2;
 export function resolveSurfaceForTerrain(terrain: TerrainHeightKind): ImpactSurfaceKind {
   switch (terrain) {
     case 'desert_dunes':
+    case 'beach_coast':
       return 'sand';
     case 'muddy_plains':
       return 'dirt';
@@ -641,9 +642,9 @@ export function createLingeringImpactFx(options?: {
 }): LingeringImpactFxRig {
   const baseScale = options?.scale ?? 1.0;
   const seed = options?.seed ?? 31;
-  const durationSec = Math.max(3.0, Math.min(5.0, options?.durationSec ?? DEFAULT_LINGERING_SMOKE_SEC));
-  const smokeCount = options?.smokeCount ?? 9;
-  const tintHex = options?.tintHex ?? 0xff9b38;
+  const durationSec = Math.max(3.5, Math.min(6.0, options?.durationSec ?? DEFAULT_LINGERING_SMOKE_SEC));
+  const smokeCount = options?.smokeCount ?? 14;
+  const tintHex = options?.tintHex ?? 0xff8a24;
 
   const group = new THREE.Group();
   group.name = 'lingering_impact_fx';
@@ -654,7 +655,7 @@ export function createLingeringImpactFx(options?: {
   const fireTex = getSoftSmokeSpriteTexture('fireball');
   const darkTex = getSoftSmokeSpriteTexture('dark_smoke');
 
-  // 1. Soft billowing fireball billboard
+  // 1. Denser billowing fireball billboard
   const fbMat = new THREE.SpriteMaterial({
     map: fireTex ?? undefined,
     color: tintHex,
@@ -664,45 +665,46 @@ export function createLingeringImpactFx(options?: {
     depthWrite: false,
   });
   const fireball = new THREE.Sprite(fbMat);
-  fireball.position.y = 0.85 * baseScale;
+  fireball.position.y = 0.95 * baseScale;
   fireball.userData.excludeFromBounds = true;
   group.add(fireball);
   disposables.push(fbMat);
 
-  // 2. Bright incandescent core sprite
+  // 2. Instant 2-frame white flash / incandescent core sprite
   const coreMat = new THREE.SpriteMaterial({
     map: fireTex ?? undefined,
-    color: 0xfff8dc,
+    color: 0xffffff,
     transparent: true,
     opacity: 0,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
   const fireballCore = new THREE.Sprite(coreMat);
-  fireballCore.position.y = 0.75 * baseScale;
+  fireballCore.position.y = 0.82 * baseScale;
   fireballCore.userData.excludeFromBounds = true;
   group.add(fireballCore);
   disposables.push(coreMat);
 
-  // 3. Thin subtle dust-ring ripple (no thick flat yellow donut)
-  const ringGeo = new THREE.RingGeometry(0.92, 1.0, 36);
+  // 3. Crisp expanding ground shockwave ring
+  const ringGeo = new THREE.RingGeometry(0.86, 1.0, 48);
   ringGeo.rotateX(-Math.PI / 2);
   const ringMat = new THREE.MeshBasicMaterial({
-    color: 0xbda98e,
+    color: 0xfef3c7,
     transparent: true,
     opacity: 0,
     side: THREE.DoubleSide,
     depthWrite: false,
+    blending: THREE.AdditiveBlending,
     polygonOffset: true,
     polygonOffsetFactor: -3,
   });
   const shockRing = new THREE.Mesh(ringGeo, ringMat);
-  shockRing.position.y = 0.08;
+  shockRing.position.y = 0.1;
   shockRing.userData.excludeFromBounds = true;
   group.add(shockRing);
   disposables.push(ringGeo, ringMat);
 
-  // 4. Rising dark smoke column (3-5s fade)
+  // 4. Taller rising dark billowing smoke plume (layered soot core + lighter outer drift)
   const smokeSprites: THREE.Sprite[] = [];
   const smokeMeta: LingeringImpactSmokeMeta[] = [];
   for (let i = 0; i < smokeCount; i++) {
@@ -710,9 +712,10 @@ export function createLingeringImpactFx(options?: {
     const h2 = detHash01(seed + i * 11.3);
     const h3 = detHash01(seed + i * 3.1);
     const ang = h1 * Math.PI * 2;
+    const isOuter = i % 3 === 2;
     const mat = new THREE.SpriteMaterial({
       map: darkTex ?? undefined,
-      color: i % 3 === 0 ? 0x262930 : 0x3b3f47,
+      color: isOuter ? 0x525864 : i % 3 === 0 ? 0x16181d : 0x262a31,
       transparent: true,
       opacity: 0,
       depthWrite: false,
@@ -724,21 +727,21 @@ export function createLingeringImpactFx(options?: {
     group.add(spr);
     smokeSprites.push(spr);
     smokeMeta.push({
-      delaySec: i * 0.14,
-      offsetX: Math.cos(ang) * (0.18 + h2 * 0.55) * baseScale,
-      offsetZ: Math.sin(ang) * (0.18 + h2 * 0.55) * baseScale,
-      driftX: (h2 - 0.5) * 0.85 * baseScale,
-      driftZ: (h3 - 0.5) * 0.85 * baseScale,
-      riseSpeed: (1.55 + h3 * 1.35) * baseScale,
-      startScale: (1.35 + h2 * 0.65) * baseScale,
-      endScale: (4.4 + h3 * 2.1) * baseScale,
-      maxOpacity: 0.58 + h1 * 0.22,
+      delaySec: i * 0.11,
+      offsetX: Math.cos(ang) * (0.2 + h2 * 0.85) * baseScale,
+      offsetZ: Math.sin(ang) * (0.2 + h2 * 0.85) * baseScale,
+      driftX: (h2 - 0.5) * 1.45 * baseScale,
+      driftZ: (h3 - 0.5) * 1.45 * baseScale,
+      riseSpeed: (2.35 + h3 * 2.15) * baseScale,
+      startScale: (1.55 + h2 * 0.8) * baseScale,
+      endScale: (5.6 + h3 * 2.8) * baseScale,
+      maxOpacity: isOuter ? 0.44 + h1 * 0.16 : 0.72 + h1 * 0.2,
     });
   }
 
-  // 5. Dynamic blast point light
-  const flashLight = new THREE.PointLight(0xffb454, 0, 24 * baseScale, 1.5);
-  flashLight.position.y = 1.6 * baseScale;
+  // 5. Stronger dynamic blast point light
+  const flashLight = new THREE.PointLight(0xffcb80, 0, 38 * baseScale, 1.4);
+  flashLight.position.y = 1.9 * baseScale;
   group.add(flashLight);
 
   return {
@@ -771,49 +774,55 @@ export function updateLingeringImpactFx(
   }
   rig.group.visible = true;
 
-  // Fireball burns vividly and cools over ~1.45s
-  const fbDur = 1.45;
+  // Denser expanding fireball burns vividly and cools over ~1.75s
+  const fbDur = 1.75;
   if (dt <= fbDur) {
     const fu = dt / fbDur;
-    const enter = dt < 0.06 ? dt / 0.06 : 1;
-    const fade = enter * Math.pow(1 - fu, 1.35);
-    const sz = rig.baseScale * (2.6 + Math.pow(fu, 0.45) * 4.8);
+    const enter = dt < 0.04 ? dt / 0.04 : 1;
+    const fade = enter * Math.pow(1 - fu, 1.2);
+    const sz = rig.baseScale * (3.2 + Math.pow(fu, 0.42) * 6.4);
     rig.fireball.visible = true;
-    rig.fireball.position.y = rig.baseScale * (0.75 + fu * 1.9);
+    rig.fireball.position.y = rig.baseScale * (0.85 + fu * 2.8);
     rig.fireball.scale.set(sz, sz, 1);
-    (rig.fireball.material as THREE.SpriteMaterial).opacity = fade * 0.92;
+    (rig.fireball.material as THREE.SpriteMaterial).opacity = Math.min(1, fade * 0.98);
   } else {
     rig.fireball.visible = false;
   }
 
-  // Hot white-yellow core flash (~0.55s)
+  // Instant 2-frame white flash (<= ~0.05s) cooling into incandescent core (~0.55s)
   const coreDur = 0.55;
   if (dt <= coreDur) {
+    const isWhiteFlash = dt <= 0.055;
     const cu = dt / coreDur;
-    const cSz = rig.baseScale * (1.8 + Math.pow(cu, 0.4) * 3.1);
+    const cSz = isWhiteFlash
+      ? rig.baseScale * (5.2 + dt * 45)
+      : rig.baseScale * (2.6 + Math.pow(cu, 0.4) * 3.8);
     rig.fireballCore.visible = true;
-    rig.fireballCore.position.y = rig.baseScale * (0.68 + cu * 0.75);
+    rig.fireballCore.position.y = rig.baseScale * (0.82 + cu * 0.9);
     rig.fireballCore.scale.set(cSz, cSz, 1);
-    (rig.fireballCore.material as THREE.SpriteMaterial).opacity = Math.pow(1 - cu, 1.9) * 0.95;
+    const cMat = rig.fireballCore.material as THREE.SpriteMaterial;
+    cMat.color.setHex(isWhiteFlash ? 0xffffff : 0xffe49e);
+    cMat.opacity = isWhiteFlash ? 1.0 : Math.pow(1 - cu, 1.7) * 0.96;
   } else {
     rig.fireballCore.visible = false;
   }
 
-  // Thin subtle dust-ring ripple (~0.65s, max radius ~3.5m, opacity 0.35 -> 0)
-  const ringDur = 0.65;
+  // Crisp expanding ground shockwave ring (~0.75s, up to 9.5m)
+  const ringDur = 0.75;
   if (dt <= ringDur) {
     const ru = dt / ringDur;
-    const ease = 1 - Math.pow(1 - ru, 2.8);
+    const ease = 1 - Math.pow(1 - ru, 3.0);
     rig.shockRing.visible = true;
-    const r = Math.min(3.6, rig.baseScale * (0.45 + ease * 2.85));
+    const r = Math.min(9.5, rig.baseScale * (0.7 + ease * 7.8));
     rig.shockRing.scale.setScalar(r);
-    (rig.shockRing.material as THREE.MeshBasicMaterial).opacity = Math.pow(1 - ru, 1.6) * 0.35;
+    (rig.shockRing.material as THREE.MeshBasicMaterial).opacity = Math.pow(1 - ru, 1.45) * 0.78;
   } else {
     rig.shockRing.visible = false;
   }
 
-  // Dynamic illumination pulse
-  rig.flashLight.intensity = 16 * rig.baseScale * Math.exp(-3.4 * dt);
+  // Dynamic illumination spike (hard white pop on touchdown)
+  rig.flashLight.intensity =
+    (dt <= 0.06 ? 40 : 24) * rig.baseScale * Math.exp(-3.1 * dt);
 
   // Rising dark smoke column (3-5s smooth fade)
   for (let i = 0; i < rig.smokeSprites.length; i++) {

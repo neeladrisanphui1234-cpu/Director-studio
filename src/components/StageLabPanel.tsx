@@ -83,11 +83,37 @@ import {
   parseSceneScriptV2,
 } from '../sim/sceneScriptRunner';
 import {
+  type GlbAssetCategory,
   type GradientSkyDomeHandle,
+  type RealWorldSizeSpec,
+  type SizeMeasureAxis,
+  applyRealWorldScaleToObject,
+  clearAssetSizeCalibration,
   createGradientSkyDome,
   disposeGlbGroup,
+  finalizeActorScaleAndBounds,
+  inferGlbCategory,
   loadHeroGlbFromFile,
+  loadModelsManifestFromServer,
+  measureObjectBoundsM,
+  registerRuntimeGlb,
+  resolveRealWorldSizeSpec,
+  setAssetSizeCalibration,
+  setRuntimeYawOffset,
 } from '../sim/glbHeroLoader';
+import type { AutoRigMap } from '../sim/autoRig';
+import {
+  type GithubSyncConfig,
+  type GlbManifestEntry,
+  MAX_GLB_UPLOAD_BYTES,
+  listGlbsFromIndexedDb,
+  loadGithubSyncConfig,
+  sanitizeGlbFilename,
+  saveGithubSyncConfig,
+  saveGlbToIndexedDb,
+  uploadGlbBatchToGithub,
+  upsertLocalModelsManifestEntry,
+} from '../sim/glbUploadStore';
 import {
   type ExplodedViewHandle,
   applyExplodedView,
@@ -109,9 +135,26 @@ import {
   type EvaluatedTacFrame,
   STARTER_TAC_SCRIPT,
   TAC_HERO_PRESETS,
+  TAC_PLAYBOOK_TEMPLATES,
   buildTacSfxCuesJson,
   compileTacDsl,
 } from '../sim/tacDslCompiler';
+import {
+  AUTO_DIRECTOR_HEROES,
+  AUTO_DIRECTOR_TERRAINS,
+  AUTO_DIRECTOR_THREATS,
+  type AutoDirectorDuration,
+  type SavedTacScript,
+  clearGlbProbeCache,
+  createSavedScript,
+  downloadTacAudioCuesBundle,
+  duplicateSavedScript,
+  generateAutoDirectorScript,
+  loadSavedTacScripts,
+  persistSavedTacScripts,
+  runAsyncGlbProbeForTimeline,
+  runSyncPreFlightChecks,
+} from '../sim/tacDirectorTools';
 import {
   type TacConsoleRunnerHandle,
   createTacConsoleRunner,
@@ -120,10 +163,14 @@ import {
   EMPTY_TAC_OVERLAY,
   type ProjectedTacCallout,
   type ProjectedTacLockOn,
+  type ProjectedTacMapMarker,
   TacCutsceneOverlay,
   type TacOverlaySnapshot,
   drawTacOverlaysToCanvas,
+  getFilterCssForMode,
+  getFlirFilterForMood,
 } from './TacCutsceneOverlay';
+import { BaseLayoutTab } from './BaseLayoutTab';
 
 const _tacProjVec = new THREE.Vector3();
 
@@ -133,8 +180,44 @@ function projectTacOverlaySnapshot(
 ): { snapshot: TacOverlaySnapshot; sig: string } {
   const isFlir = frame.camera.preset === 'FLIR';
   const flirGun = frame.camera.gun ?? '105MM';
+  const filterMode = frame.activeFilter?.mode ?? null;
+  const filterCss = filterMode
+    ? getFilterCssForMode(filterMode, frame.mood)
+    : isFlir
+      ? getFlirFilterForMood(frame.mood)
+      : '';
+  const flirFilter = filterCss;
+  const hudAlt = Math.max(0, frame.camera.pos.y);
+  const hudRng = Math.hypot(
+    frame.camera.pos.x - frame.camera.target.x,
+    frame.camera.pos.y - frame.camera.target.y,
+    frame.camera.pos.z - frame.camera.target.z,
+  );
+  const isMapZoom = frame.camera.preset === 'MAP_ZOOM';
+  const mapMarkers: ProjectedTacMapMarker[] = [];
+  if (isMapZoom) {
+    const pulse = (frame.t * 1.4) % 1;
+    for (let i = 0; i < frame.unitList.length; i++) {
+      const u = frame.unitList[i];
+      if (!u.visible || !u.alive) continue;
+      _tacProjVec.set(u.pos.x, u.pos.y, u.pos.z).project(camera);
+      if (_tacProjVec.z > 1) continue;
+      const xPct = (_tacProjVec.x * 0.5 + 0.5) * 100;
+      const yPct = (-_tacProjVec.y * 0.5 + 0.5) * 100;
+      if (xPct < -5 || xPct > 105 || yPct < -5 || yPct > 105) continue;
+      mapMarkers.push({
+        id: u.id,
+        team: u.team,
+        xPct: Math.max(4, Math.min(96, xPct)),
+        yPct: Math.max(6, Math.min(94, yPct)),
+        pulse,
+      });
+    }
+  }
+  const xrayActive = Boolean(frame.activeXray);
   const radar = frame.activeRadar;
   const lensSmear = frame.activeLensSmear;
+  const voxMap = frame.activeVoxMap;
   const callouts: ProjectedTacCallout[] = [];
   const locks: ProjectedTacLockOn[] = [];
 
@@ -153,6 +236,7 @@ function projectTacOverlaySnapshot(
       xPct,
       yPct,
       opacity: co.opacity,
+      size: co.size ?? 'md',
     });
   }
 
@@ -179,18 +263,69 @@ function projectTacOverlaySnapshot(
   const smearSig = lensSmear
     ? `${lensSmear.id}:${Math.round(lensSmear.dripProgress * 24)}:${Math.round(lensSmear.opacity * 20)}`
     : '';
+  const voxMapSig = voxMap
+    ? `${voxMap.id}:${Math.round(voxMap.age * 15)}:${Math.round(voxMap.opacity * 20)}`
+    : '';
   const coSig = callouts
-    .map((c) => `${c.id}:${Math.round(c.xPct)}:${Math.round(c.yPct)}:${Math.round(c.opacity * 20)}`)
+    .map((c) => `${c.id}:${c.size ?? 'md'}:${Math.round(c.xPct)}:${Math.round(c.yPct)}:${Math.round(c.opacity * 20)}`)
     .join('|');
   const lkSig = locks
     .map((l) => `${l.id}:${Math.round(l.xPct)}:${Math.round(l.yPct)}:${Math.round(l.opacity * 20)}`)
     .join('|');
-  const sig = `${isFlir ? 1 : 0}|${flirGun}|${radarSig}|${smearSig}|${coSig}|${lkSig}`;
+  const mkSig = mapMarkers
+    .map((m) => `${m.id}:${Math.round(m.xPct)}:${Math.round(m.yPct)}:${Math.round(m.pulse * 12)}`)
+    .join('|');
+  const hudStat = frame.activeHudStat;
+  const hsSig = hudStat
+    ? `${hudStat.id}:${Math.round(hudStat.displayValue)}`
+    : '';
+  const sig = `${isFlir ? 1 : 0}|${flirGun}|${filterMode ?? ''}|${filterCss}|${Math.round(hudAlt)}|${Math.round(hudRng)}|${isMapZoom ? 1 : 0}|${xrayActive ? 1 : 0}|${hsSig}|${radarSig}|${smearSig}|${voxMapSig}|${coSig}|${lkSig}|${mkSig}`;
 
   return {
-    snapshot: { isFlir, flirGun, radar, lensSmear, callouts, locks },
+    snapshot: {
+      isFlir,
+      flirGun,
+      flirFilter,
+      filterMode,
+      filterCss,
+      hudAlt,
+      hudRng,
+      isMapZoom,
+      mapMarkers,
+      xrayActive,
+      hudStat,
+      radar,
+      lensSmear,
+      voxMap,
+      callouts,
+      locks,
+    },
     sig,
   };
+}
+
+function frameInspectorCamera(
+  camera: THREE.PerspectiveCamera,
+  controls: OrbitControls,
+  obj: THREE.Object3D,
+  elevRad: number,
+): void {
+  obj.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(obj);
+  const sphere = new THREE.Sphere();
+  box.getBoundingSphere(sphere);
+  const radius = Math.max(0.4, sphere.radius);
+  camera.fov = 42;
+  camera.updateProjectionMatrix();
+  // Frame normalized bounding sphere cleanly at radius * 2.8
+  const dist = Math.max(1.2, radius * 2.8);
+  camera.position.set(
+    sphere.center.x + Math.cos(0.65) * dist,
+    sphere.center.y + Math.sin(elevRad) * dist,
+    sphere.center.z + Math.sin(0.65) * dist,
+  );
+  controls.target.copy(sphere.center);
+  controls.update();
 }
 
 function combatClassToCampaignKind(catalogId: string): CampaignUnitState['kind'] {
@@ -226,7 +361,7 @@ const DEMO_DURATION_SEC = 6.0;
 const GRID_XS = [-10, -7.5, -5, -2.5, 0, 2.5, 5, 7.5, 10] as const;
 const GRID_ZS = [-6, -3, 0, 3, 6] as const;
 
-type LabMode = 'command' | 'inspector' | 'sandbox' | 'script';
+type LabMode = 'command' | 'layout' | 'inspector' | 'sandbox' | 'script';
 
 interface SandboxUnitActor {
   item: SandboxPlacementItem;
@@ -279,7 +414,11 @@ export const StageLabPanel: React.FC<{
   onAdvancedChange?: (open: boolean) => void;
 }> = ({ onClose, safeZoneVisible: externalSafeZone, onSendToExport, onAdvancedChange }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const showSafeZone = Boolean(externalSafeZone);
+  const [localSafeZone, setLocalSafeZone] = useState<boolean>(Boolean(externalSafeZone));
+  useEffect(() => {
+    if (externalSafeZone !== undefined) setLocalSafeZone(Boolean(externalSafeZone));
+  }, [externalSafeZone]);
+  const showSafeZone = localSafeZone;
 
   const [mode, setMode] = useState<LabMode>('command');
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
@@ -290,7 +429,55 @@ export const StageLabPanel: React.FC<{
   );
   const [tacOverlay, setTacOverlay] = useState<TacOverlaySnapshot>(EMPTY_TAC_OVERLAY);
   const [sfxCopyStatus, setSfxCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle');
+  const [cueBundleStatus, setCueBundleStatus] = useState<string>('');
   const [mobileScriptOpen, setMobileScriptOpen] = useState(false);
+
+  // 1) Saved Scripts library (localStorage)
+  const [savedScripts, setSavedScripts] = useState<SavedTacScript[]>(() =>
+    loadSavedTacScripts(),
+  );
+  const [activeSavedId, setActiveSavedId] = useState<string | null>(null);
+  const [scriptNameDraft, setScriptNameDraft] = useState<string>('');
+  const [renamingSaved, setRenamingSaved] = useState<boolean>(false);
+  const [savedOpen, setSavedOpen] = useState<boolean>(false);
+
+  // 2) Shot List Auto-Director
+  const [autoDirOpen, setAutoDirOpen] = useState<boolean>(false);
+  const [autoHeroId, setAutoHeroId] = useState<string>(AUTO_DIRECTOR_HEROES[0].id);
+  const [autoThreatId, setAutoThreatId] = useState<string>(AUTO_DIRECTOR_THREATS[0].id);
+  const [autoTerrain, setAutoTerrain] = useState<(typeof AUTO_DIRECTOR_TERRAINS)[number]['id']>('desert_dunes');
+  const [autoDuration, setAutoDuration] = useState<AutoDirectorDuration>(38);
+
+  // 3) Pre-Flight Check state (with live async GLB probe)
+  const [preFlightOpen, setPreFlightOpen] = useState<boolean>(false);
+  const [glbProbeTick, setGlbProbeTick] = useState<number>(0);
+  const [glbStatuses, setGlbStatuses] = useState<
+    Map<string, 'ok' | 'fallback' | 'missing' | 'procedural'>
+  >(() => new Map());
+  const [glbProbing, setGlbProbing] = useState<boolean>(false);
+
+  useEffect(() => {
+    persistSavedTacScripts(savedScripts);
+  }, [savedScripts]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setGlbProbing(true);
+    runAsyncGlbProbeForTimeline(compiledTac).then((map) => {
+      if (cancelled) return;
+      setGlbStatuses(map);
+      setGlbProbing(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [compiledTac, glbProbeTick]);
+
+  const preFlightReport = useMemo(
+    () => runSyncPreFlightChecks(compiledTac, glbStatuses),
+    [compiledTac, glbStatuses],
+  );
+
   const [era, setEra] = useState<'all' | CatalogEra>('all');
   const [category, setCategory] = useState<'all' | CatalogCategory>('all');
   const [selectedId, setSelectedId] = useState<string>(CATALOG_ASSETS[0]?.id ?? '');
@@ -334,6 +521,7 @@ export const StageLabPanel: React.FC<{
   const [pasteText, setPasteText] = useState<string>('');
   const [pasteFeedback, setPasteFeedback] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
   const [lastPastedManifest, setLastPastedManifest] = useState<string | null>(null);
+  const [exportQuality, setExportQuality] = useState<'720p30' | '1080p60'>('1080p60');
   const [exportState, setExportState] = useState<{
     active: boolean;
     pct: number;
@@ -366,10 +554,45 @@ export const StageLabPanel: React.FC<{
   });
   const [importedGlbName, setImportedGlbName] = useState<string | null>(null);
   const [importedGlbError, setImportedGlbError] = useState<string | null>(null);
+  const [glbQueue, setGlbQueue] = useState<
+    Array<{
+      id: string;
+      originalName: string;
+      fileName: string;
+      sizeBytes: number;
+      bytes: ArrayBuffer;
+      category: GlbAssetCategory;
+      heightM: number;
+      lengthM: number;
+      widthM: number;
+      targetSize: string;
+      axis: SizeMeasureAxis;
+      yawOffsetRad: number;
+      autoRigParts: string[];
+      clipCount: number;
+      uploadState: 'ready' | 'uploading' | 'synced' | 'error';
+      uploadError?: string;
+    }>
+  >([]);
+  const [inspectorBoundsM, setInspectorBoundsM] = useState<{
+    heightM: number;
+    lengthM: number;
+    widthM: number;
+  }>({ heightM: 0, lengthM: 0, widthM: 0 });
+  const [calTargetInput, setCalTargetInput] = useState<string>('');
+  const [calAxis, setCalAxis] = useState<SizeMeasureAxis>('length');
+  const [calSource, setCalSource] = useState<'calibration' | 'table' | 'category'>('category');
+  const [githubCfg, setGithubCfg] = useState<GithubSyncConfig>(() => loadGithubSyncConfig());
+  const [githubPanelOpen, setGithubPanelOpen] = useState<boolean>(false);
+  const [githubStatus, setGithubStatus] = useState<{
+    kind: 'idle' | 'busy' | 'ok' | 'err';
+    text: string;
+  }>({ kind: 'idle', text: '' });
   const [explodeAmt, setExplodeAmt] = useState<number>(0);
   const [lightingMood, setLightingMood] = useState<LightingMoodId>('daylight_desert');
   const glbInputRef = useRef<HTMLInputElement | null>(null);
-  const importedGlbGroupRef = useRef<THREE.Group | null>(null);
+  const glbGroupMapRef = useRef<Map<string, THREE.Group>>(new Map());
+  const inspectorFrontArrowRef = useRef<THREE.Group | null>(null);
   const explodedHandleRef = useRef<ExplodedViewHandle | null>(null);
   const exportCancelRef = useRef<(() => void) | null>(null);
   const stepSandboxAtRef = useRef<
@@ -534,6 +757,22 @@ export const StageLabPanel: React.FC<{
       disposeExplodedView(explodedHandleRef.current);
       explodedHandleRef.current = null;
     }
+    if (inspectorFrontArrowRef.current) {
+      cur.scene.remove(inspectorFrontArrowRef.current);
+      inspectorFrontArrowRef.current.traverse((obj) => {
+        const mesh = obj as { geometry?: THREE.BufferGeometry; material?: THREE.Material | THREE.Material[] };
+        mesh.geometry?.dispose?.();
+        if (mesh.material) {
+          const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const mat of list) {
+            const sprMat = mat as THREE.SpriteMaterial;
+            if (sprMat.map) sprMat.map.dispose();
+            mat.dispose();
+          }
+        }
+      });
+      inspectorFrontArrowRef.current = null;
+    }
     if (cur.activeAsset) {
       cur.scene.remove(cur.activeAsset.group);
       cur.activeAsset.dispose();
@@ -589,6 +828,8 @@ export const StageLabPanel: React.FC<{
     renderer.setSize(container.clientWidth || 640, container.clientHeight || 480);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = LIGHTING_MOOD_PRESETS.daylight_desert.exposure;
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
@@ -601,7 +842,7 @@ export const StageLabPanel: React.FC<{
       initMood.skyTopHex,
       initMood.skyMidHex,
       initMood.skyHorizonHex,
-      190,
+      760,
     );
     scene.add(skyDome.mesh);
 
@@ -609,7 +850,7 @@ export const StageLabPanel: React.FC<{
       42,
       (container.clientWidth || 640) / Math.max(1, container.clientHeight || 480),
       0.1,
-      320,
+      1400,
     );
     camera.position.set(6, 4.2, 7.5);
 
@@ -628,8 +869,9 @@ export const StageLabPanel: React.FC<{
     scene.add(hemi);
     const sun = new THREE.DirectionalLight(initMood.keyHex, initMood.keyIntensity);
     sun.position.set(initMood.keyPos[0], initMood.keyPos[1], initMood.keyPos[2]);
-    configureShadowKeyLight(sun, 32, 1024);
+    configureShadowKeyLight(sun, 32, 2048);
     scene.add(sun);
+    scene.add(sun.target);
     const fill = new THREE.DirectionalLight(0xa3c9e8, 0.55);
     fill.position.set(-10, 6, 9);
     scene.add(fill);
@@ -637,10 +879,11 @@ export const StageLabPanel: React.FC<{
     rim.position.set(initMood.rimPos[0], initMood.rimPos[1], initMood.rimPos[2]);
     scene.add(rim);
 
-    const groundGeo = new THREE.PlaneGeometry(340, 340);
+    // Doubled ±400m arena ground (800m × 800m) for jets and long-range SAM duels
+    const groundGeo = new THREE.PlaneGeometry(800, 800);
     const groundMat = new THREE.MeshStandardMaterial({
       color: initMood.groundTintHex,
-      map: createProceduralGroundTexture('desert', 14),
+      map: createProceduralGroundTexture('desert', 20),
       roughness: 0.92,
       metalness: 0.04,
     });
@@ -649,7 +892,7 @@ export const StageLabPanel: React.FC<{
     ground.receiveShadow = true;
     scene.add(ground);
 
-    const grid = new THREE.GridHelper(36, 36, 0x3b4858, 0x1f2733);
+    const grid = new THREE.GridHelper(80, 40, 0x3b4858, 0x1f2733);
     grid.position.y = 0.005;
     scene.add(grid);
 
@@ -954,7 +1197,18 @@ export const StageLabPanel: React.FC<{
       const st = stateRef.current;
 
       if (st.playing) {
-        localTRef.current = (localTRef.current + dt) % st.durationSec;
+        if (st.mode === 'command') {
+          const nextT = localTRef.current + dt;
+          if (nextT >= st.durationSec) {
+            localTRef.current = st.durationSec;
+            setScrubSec(st.durationSec);
+            setPlaying(false);
+          } else {
+            localTRef.current = nextT;
+          }
+        } else {
+          localTRef.current = (localTRef.current + dt) % st.durationSec;
+        }
       } else {
         localTRef.current = Math.max(0, Math.min(st.durationSec, st.scrubSec));
       }
@@ -969,6 +1223,7 @@ export const StageLabPanel: React.FC<{
           skyDome: cur.skyDome,
           ground: cur.ground,
         });
+        cur.renderer.toneMappingExposure = LIGHTING_MOOD_PRESETS[tf.mood].exposure;
         syncTacOverlayRef.current(tf, cur.camera);
         if (st.playing) {
           uiThrottle += dt;
@@ -1068,6 +1323,15 @@ export const StageLabPanel: React.FC<{
         cur.controls.enabled = true;
         if (cur.activeAsset) {
           cur.activeAsset.update(localT);
+          const assetUd = cur.activeAsset.group.userData as {
+            mixer?: THREE.AnimationMixer;
+            idle?: (t: number, dt?: number) => void;
+          };
+          if (assetUd.mixer) {
+            assetUd.mixer.update(dt);
+          } else if (assetUd.idle) {
+            assetUd.idle(localT, dt);
+          }
           updateFlagDecals(cur.activeAsset.group, localT);
         }
         for (let i = 0; i < cur.demoHandles.length; i++) {
@@ -1114,8 +1378,13 @@ export const StageLabPanel: React.FC<{
     if (!cur) return;
     const mood = LIGHTING_MOOD_PRESETS[lightingMood];
     const layer = DIORAMA_STYLE_LAYERS[activeStyleId];
+    cur.renderer.toneMappingExposure = mood.exposure;
     cur.scene.background = new THREE.Color(mood.skyHorizonHex);
-    cur.scene.fog = new THREE.FogExp2(mood.skyHorizonHex, mood.fogDensity);
+    // Disable fog completely inside Asset Inspector; soften density for expanded ±400m arena elsewhere
+    cur.scene.fog =
+      mode === 'inspector'
+        ? null
+        : new THREE.FogExp2(mood.skyHorizonHex, mood.fogDensity * 0.5);
     cur.skyDome.updateColors(mood.skyTopHex, mood.skyMidHex, mood.skyHorizonHex);
     cur.hemi.color.setHex(mood.hemiSkyHex);
     cur.hemi.groundColor.setHex(mood.hemiGroundHex);
@@ -1144,6 +1413,25 @@ export const StageLabPanel: React.FC<{
     );
     gMat.needsUpdate = true;
   }, [lightingMood, activeStyleId, mode, sandbox.terrain]);
+
+  // Hydrate models_manifest.json calibrations + previously uploaded local .glb files from IndexedDB
+  useEffect(() => {
+    let active = true;
+    void loadModelsManifestFromServer();
+    void listGlbsFromIndexedDb()
+      .then((records) => {
+        if (!active) return;
+        for (const rec of records) {
+          registerRuntimeGlb(rec.fileName, rec.bytes);
+        }
+      })
+      .catch(() => {
+        // IndexedDB may be unavailable in restricted frames
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Swap single Inspector asset, Blast Demo, OR Battle Sandbox scene cleanly on the 1 canvas
   useEffect(() => {
@@ -1510,11 +1798,61 @@ export const StageLabPanel: React.FC<{
       return;
     }
 
-    // Inspector mode: single active asset
+    // Inspector mode: disable fog completely so models never wash out
+    cur.scene.fog = null;
+
+    // Helper: create a crisp floor FRONT (+X) orientation arrow inside Asset Inspector
+    const mountInspectorFrontArrow = (targetLenM: number) => {
+      const grp = new THREE.Group();
+      grp.name = 'inspector_front_arrow';
+      const arrowLen = Math.max(2.6, Math.min(18, targetLenM * 0.72 + 1.2));
+      const arrow = new THREE.ArrowHelper(
+        new THREE.Vector3(1, 0, 0),
+        new THREE.Vector3(0, 0.06, 0),
+        arrowLen,
+        0x10b981,
+        Math.min(1.4, arrowLen * 0.24),
+        Math.min(0.85, arrowLen * 0.14),
+      );
+      grp.add(arrow);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 64;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = 'rgba(2, 6, 23, 0.78)';
+        ctx.fillRect(4, 8, 248, 48);
+        ctx.strokeStyle = '#10b981';
+        ctx.lineWidth = 4;
+        ctx.strokeRect(4, 8, 248, 48);
+        ctx.fillStyle = '#6ee7b7';
+        ctx.font = 'bold 28px system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('FRONT (+X)', 128, 33);
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      const sprMat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+      const label = new THREE.Sprite(sprMat);
+      label.position.set(arrowLen + 1.15, 0.35, 0);
+      label.scale.set(Math.max(1.8, arrowLen * 0.36), Math.max(0.45, arrowLen * 0.09), 1);
+      label.renderOrder = 10;
+      grp.add(label);
+
+      cur.scene.add(grp);
+      inspectorFrontArrowRef.current = grp;
+    };
+
     // Inspector mode: imported local .glb override OR single catalog asset
-    if (importedGlbName && importedGlbGroupRef.current) {
-      const glbGroup = importedGlbGroupRef.current;
+    const activeQueuedGroup = importedGlbName ? glbGroupMapRef.current.get(importedGlbName) : null;
+    if (importedGlbName && activeQueuedGroup) {
+      const glbGroup = activeQueuedGroup;
       glbGroup.position.set(0, 0, 0);
+      const glbRecal = glbGroup.userData?.recalibrate as
+        | ((spec?: RealWorldSizeSpec) => void)
+        | undefined;
+      if (glbRecal) glbRecal();
       cur.scene.add(glbGroup);
       cur.activeAsset = {
         id: `imported:${importedGlbName}`,
@@ -1524,25 +1862,22 @@ export const StageLabPanel: React.FC<{
         monumentalEligible: false,
         update: () => {},
         dispose: () => {
-          // Keep importedGlbGroupRef alive until user clears or imports a new file
+          // Keep queued group cached until explicitly removed from queue
         },
       };
       setIsEligible(false);
-      const box = new THREE.Box3().setFromObject(glbGroup);
-      const size = box.getSize(new THREE.Vector3());
-      const center = box.getCenter(new THREE.Vector3());
-      const radius = Math.max(0.8, size.length() * 0.5);
-      const dist = Math.max(4.5, radius * 2.45);
-      const elev = monumentalAngle ? 0.24 : 0.42;
-      cur.camera.fov = 42;
-      cur.camera.updateProjectionMatrix();
-      cur.camera.position.set(
-        center.x + Math.cos(0.65) * dist,
-        center.y + Math.sin(elev) * dist,
-        center.z + Math.sin(0.65) * dist,
-      );
-      cur.controls.target.copy(center);
-      cur.controls.update();
+      const glbBounds = measureObjectBoundsM(glbGroup);
+      const glbSpec = resolveRealWorldSizeSpec(importedGlbName);
+      setInspectorBoundsM({
+        heightM: glbBounds.heightM,
+        lengthM: glbBounds.lengthM,
+        widthM: glbBounds.widthM,
+      });
+      setCalAxis(glbSpec.axis);
+      setCalTargetInput(glbSpec.sizeM.toFixed(1).replace(/\.0$/, ''));
+      setCalSource(glbSpec.source);
+      mountInspectorFrontArrow(glbBounds.lengthM);
+      frameInspectorCamera(cur.camera, cur.controls, glbGroup, monumentalAngle ? 0.24 : 0.42);
       const exGlb = prepareExplodedView(glbGroup);
       explodedHandleRef.current = exGlb;
       if (explodeAmt > 0) applyExplodedView(exGlb, explodeAmt);
@@ -1566,30 +1901,145 @@ export const StageLabPanel: React.FC<{
       countryKey: blueCountry,
       side: 'blue',
     });
+    const procSpec = resolveRealWorldSizeSpec(handle.id, handle.category);
+    finalizeActorScaleAndBounds(handle.group, handle.id, handle.category, {
+      alignMinYToZero: true,
+      centerXZ: true,
+    });
     cur.scene.add(handle.group);
     cur.activeAsset = handle;
     setIsEligible(handle.monumentalEligible);
 
-    const box = new THREE.Box3().setFromObject(handle.group);
-    const size = box.getSize(new THREE.Vector3());
-    const center = box.getCenter(new THREE.Vector3());
-    const radius = Math.max(0.8, size.length() * 0.5);
-    const dist = Math.max(4.5, radius * 2.45);
+    const procBounds = measureObjectBoundsM(handle.group);
+    setInspectorBoundsM({
+      heightM: procBounds.heightM,
+      lengthM: procBounds.lengthM,
+      widthM: procBounds.widthM,
+    });
+    setCalAxis(procSpec.axis);
+    setCalTargetInput(procSpec.sizeM.toFixed(1).replace(/\.0$/, ''));
+    setCalSource(procSpec.source);
+
     const useLow = monumentalAngle || handle.monumentalEligible;
-    const elev = useLow ? 0.24 : 0.52;
-    cur.camera.fov = 42;
-    cur.camera.updateProjectionMatrix();
-    cur.camera.position.set(
-      center.x + Math.cos(0.65) * dist,
-      center.y + Math.sin(elev) * dist,
-      center.z + Math.sin(0.65) * dist,
-    );
-    cur.controls.target.copy(center);
-    cur.controls.update();
+    frameInspectorCamera(cur.camera, cur.controls, handle.group, useLow ? 0.24 : 0.46);
     const exHandle = prepareExplodedView(handle.group);
     explodedHandleRef.current = exHandle;
     if (explodeAmt > 0) applyExplodedView(exHandle, explodeAmt);
   }, [mode, selectedId, blastDemo, monumentalAngle, styleId, camoPreset, blueCountry, redCountry, sandbox, sandboxPlan, scriptTimeline, compiledTac, importedGlbName]);
+
+  const applyInspectorCalibration = (nextSizeStr: string, nextAxis: SizeMeasureAxis) => {
+    setCalTargetInput(nextSizeStr);
+    setCalAxis(nextAxis);
+    const parsed = parseFloat(nextSizeStr);
+    if (!Number.isFinite(parsed) || parsed < 0.1 || parsed > 500) return;
+
+    const cur = sceneRef.current;
+    const activeKey = importedGlbName || selectedId;
+    if (!activeKey || !cur?.activeAsset) return;
+
+    const spec: RealWorldSizeSpec = { sizeM: parsed, axis: nextAxis };
+    setAssetSizeCalibration(activeKey, spec);
+
+    const obj = cur.activeAsset.group;
+    const recal = obj.userData?.recalibrate as
+      | ((s?: RealWorldSizeSpec) => void)
+      | undefined;
+    if (recal) {
+      recal(spec);
+    } else {
+      finalizeActorScaleAndBounds(obj, activeKey, cur.activeAsset.category, {
+        overrideSpec: spec,
+        alignMinYToZero: true,
+        centerXZ: true,
+      });
+    }
+
+    const updatedBounds = measureObjectBoundsM(obj);
+    setInspectorBoundsM({
+      heightM: updatedBounds.heightM,
+      lengthM: updatedBounds.lengthM,
+      widthM: updatedBounds.widthM,
+    });
+    setCalSource('calibration');
+    if (importedGlbName) {
+      const yawNow = typeof obj.userData?.yawOffsetRad === 'number' ? obj.userData.yawOffsetRad : 0;
+      const catNow = (obj.userData?.category as GlbAssetCategory | undefined) ?? inferGlbCategory(importedGlbName);
+      upsertLocalModelsManifestEntry(importedGlbName, {
+        fileName: importedGlbName,
+        yawOffset: yawNow,
+        targetMeters: parsed,
+        axis: nextAxis,
+        category: catNow,
+        updatedAt: Date.now(),
+      });
+      setGlbQueue((prev) =>
+        prev.map((q) =>
+          q.fileName === importedGlbName
+            ? {
+                ...q,
+                heightM: updatedBounds.heightM,
+                lengthM: updatedBounds.lengthM,
+                widthM: updatedBounds.widthM,
+                targetSize: nextSizeStr,
+                axis: nextAxis,
+              }
+            : q,
+        ),
+      );
+    }
+    const useLow = monumentalAngle || cur.activeAsset.monumentalEligible;
+    frameInspectorCamera(cur.camera, cur.controls, obj, useLow ? 0.24 : 0.46);
+  };
+
+  const handleResetInspectorCalibration = () => {
+    const cur = sceneRef.current;
+    const activeKey = importedGlbName || selectedId;
+    if (!activeKey || !cur?.activeAsset) return;
+
+    clearAssetSizeCalibration(activeKey);
+    const obj = cur.activeAsset.group;
+    const defaultSpec = resolveRealWorldSizeSpec(activeKey, cur.activeAsset.category);
+    const recal = obj.userData?.recalibrate as
+      | ((s?: RealWorldSizeSpec) => void)
+      | undefined;
+    if (recal) {
+      recal();
+    } else {
+      finalizeActorScaleAndBounds(obj, activeKey, cur.activeAsset.category, {
+        alignMinYToZero: true,
+        centerXZ: true,
+      });
+    }
+
+    const updatedBounds = measureObjectBoundsM(obj);
+    setInspectorBoundsM({
+      heightM: updatedBounds.heightM,
+      lengthM: updatedBounds.lengthM,
+      widthM: updatedBounds.widthM,
+    });
+    const nextStr = defaultSpec.sizeM.toFixed(1).replace(/\.0$/, '');
+    setCalAxis(defaultSpec.axis);
+    setCalTargetInput(nextStr);
+    setCalSource(defaultSpec.source);
+    if (importedGlbName) {
+      setGlbQueue((prev) =>
+        prev.map((q) =>
+          q.fileName === importedGlbName
+            ? {
+                ...q,
+                heightM: updatedBounds.heightM,
+                lengthM: updatedBounds.lengthM,
+                widthM: updatedBounds.widthM,
+                targetSize: nextStr,
+                axis: defaultSpec.axis,
+              }
+            : q,
+        ),
+      );
+    }
+    const useLow = monumentalAngle || cur.activeAsset.monumentalEligible;
+    frameInspectorCamera(cur.camera, cur.controls, obj, useLow ? 0.24 : 0.46);
+  };
 
   // Live Explode 0-100% cutaway slider (zero scene teardown)
   useEffect(() => {
@@ -1598,34 +2048,290 @@ export const StageLabPanel: React.FC<{
     applyExplodedView(eh, explodeAmt);
   }, [explodeAmt, mode]);
 
+  const updateGithubCfg = (patch: Partial<GithubSyncConfig>) => {
+    setGithubCfg((prev) => {
+      const next = { ...prev, ...patch };
+      saveGithubSyncConfig(next);
+      return next;
+    });
+  };
+
+  const summarizeAutoRigParts = (rig: AutoRigMap | undefined): string[] => {
+    if (!rig) return [];
+    const out: string[] = [];
+    if (rig.turrets?.length) out.push(`turret(${rig.turrets.length})`);
+    if (rig.barrels?.length) out.push(`barrel(${rig.barrels.length})`);
+    if (rig.rotors?.length) out.push(`rotor(${rig.rotors.length})`);
+    if (rig.wheels?.length) out.push(`wheel(${rig.wheels.length})`);
+    if (rig.gear?.length) out.push(`gear(${rig.gear.length})`);
+    if (rig.hatches?.length) out.push(`hatch(${rig.hatches.length})`);
+    return out;
+  };
+
   const handleImportGlbFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files = e.target.files ? Array.from(e.target.files) : [];
     e.target.value = '';
-    if (!file) return;
+    if (files.length === 0) return;
     setImportedGlbError(null);
-    try {
-      const loaded = await loadHeroGlbFromFile(file, 3.6, 0);
-      if (importedGlbGroupRef.current) {
-        importedGlbGroupRef.current.parent?.remove(importedGlbGroupRef.current);
-        disposeGlbGroup(importedGlbGroupRef.current);
+    setGithubStatus({ kind: 'idle', text: '' });
+
+    const added: typeof glbQueue = [];
+    const errors: string[] = [];
+
+    for (const file of files) {
+      const safeName = sanitizeGlbFilename(file.name);
+      try {
+        const bytes = await file.arrayBuffer();
+        const renamedFile = new File([bytes], safeName, { type: file.type || 'model/gltf-binary' });
+        const loaded = await loadHeroGlbFromFile(renamedFile);
+        const cat = (loaded.userData?.category as GlbAssetCategory | undefined) ?? inferGlbCategory(safeName);
+        finalizeActorScaleAndBounds(loaded, safeName, cat, {
+          alignMinYToZero: true,
+          centerXZ: true,
+        });
+
+        const prevGroup = glbGroupMapRef.current.get(safeName);
+        if (prevGroup) {
+          prevGroup.parent?.remove(prevGroup);
+          disposeGlbGroup(prevGroup);
+        }
+        glbGroupMapRef.current.set(safeName, loaded);
+        registerRuntimeGlb(safeName, bytes);
+        void saveGlbToIndexedDb(safeName, bytes).catch(() => {});
+
+        const bounds = measureObjectBoundsM(loaded);
+        const spec = resolveRealWorldSizeSpec(safeName);
+        const rig = loaded.userData?.autoRig as AutoRigMap | undefined;
+        const clipCount = typeof loaded.userData?.clipCount === 'number' ? loaded.userData.clipCount : 0;
+        const yawOffsetRad = typeof loaded.userData?.yawOffsetRad === 'number' ? loaded.userData.yawOffsetRad : 0;
+
+        upsertLocalModelsManifestEntry(safeName, {
+          fileName: safeName,
+          yawOffset: yawOffsetRad,
+          targetMeters: spec.sizeM,
+          axis: spec.axis,
+          category: cat,
+          updatedAt: Date.now(),
+        });
+
+        added.push({
+          id: safeName,
+          originalName: file.name,
+          fileName: safeName,
+          sizeBytes: bytes.byteLength,
+          bytes,
+          category: cat,
+          heightM: bounds.heightM,
+          lengthM: bounds.lengthM,
+          widthM: bounds.widthM,
+          targetSize: spec.sizeM.toFixed(1).replace(/\.0$/, ''),
+          axis: spec.axis,
+          yawOffsetRad,
+          autoRigParts: summarizeAutoRigParts(rig),
+          clipCount,
+          uploadState: 'ready',
+        });
+      } catch (err) {
+        errors.push(`${safeName}: ${err instanceof Error ? err.message : 'failed to parse'}`);
       }
-      importedGlbGroupRef.current = loaded;
+    }
+
+    if (added.length > 0) {
+      setGlbQueue((prev) => {
+        const next = prev.filter((item) => !added.some((a) => a.fileName === item.fileName));
+        return [...next, ...added];
+      });
+      const oversize = added.filter((a) => a.sizeBytes > MAX_GLB_UPLOAD_BYTES);
+      if (oversize.length > 0) {
+        setGithubStatus({
+          kind: 'err',
+          text: `${added.length} loaded. ${oversize.length} over 20 MB limit (blocked from GitHub upload).`,
+        });
+      } else {
+        setGithubStatus({
+          kind: 'ok',
+          text: `${added.length} model${added.length === 1 ? '' : 's'} normalized & saved locally.`,
+        });
+      }
       setBlastDemo(false);
       setMode('inspector');
-      setImportedGlbName(file.name);
-    } catch (err) {
-      setImportedGlbError(err instanceof Error ? err.message : 'Failed to parse .glb');
+      setImportedGlbName(added[added.length - 1].fileName);
+    }
+    if (errors.length > 0) {
+      setImportedGlbError(errors.join(' | '));
     }
   };
 
-  const handleClearImportedGlb = () => {
-    if (importedGlbGroupRef.current) {
-      importedGlbGroupRef.current.parent?.remove(importedGlbGroupRef.current);
-      disposeGlbGroup(importedGlbGroupRef.current);
-      importedGlbGroupRef.current = null;
+  const handleQueueCardCalibration = (
+    fileName: string,
+    nextSizeStr: string,
+    nextAxis: SizeMeasureAxis,
+  ) => {
+    const parsed = parseFloat(nextSizeStr);
+    const valid = Number.isFinite(parsed) && parsed >= 0.1 && parsed <= 500;
+    const grp = glbGroupMapRef.current.get(fileName);
+
+    let hM = 0;
+    let lM = 0;
+    let wM = 0;
+    let hasBounds = false;
+    if (valid && grp) {
+      const spec: RealWorldSizeSpec = { sizeM: parsed, axis: nextAxis };
+      setAssetSizeCalibration(fileName, spec);
+      const recal = grp.userData?.recalibrate as ((s?: RealWorldSizeSpec) => void) | undefined;
+      if (recal) recal(spec);
+      const b = measureObjectBoundsM(grp);
+      hM = b.heightM;
+      lM = b.lengthM;
+      wM = b.widthM;
+      hasBounds = true;
+      const yawNow = typeof grp.userData?.yawOffsetRad === 'number' ? grp.userData.yawOffsetRad : 0;
+      const catNow = (grp.userData?.category as GlbAssetCategory | undefined) ?? inferGlbCategory(fileName);
+      upsertLocalModelsManifestEntry(fileName, {
+        fileName,
+        yawOffset: yawNow,
+        targetMeters: parsed,
+        axis: nextAxis,
+        category: catNow,
+        updatedAt: Date.now(),
+      });
+      if (importedGlbName === fileName) {
+        setInspectorBoundsM({ heightM: hM, lengthM: lM, widthM: wM });
+        setCalTargetInput(nextSizeStr);
+        setCalAxis(nextAxis);
+        setCalSource('calibration');
+        const cur = sceneRef.current;
+        if (cur) frameInspectorCamera(cur.camera, cur.controls, grp, monumentalAngle ? 0.24 : 0.42);
+      }
     }
+
+    setGlbQueue((prev) =>
+      prev.map((q) =>
+        q.fileName === fileName
+          ? {
+              ...q,
+              targetSize: nextSizeStr,
+              axis: nextAxis,
+              ...(hasBounds ? { heightM: hM, lengthM: lM, widthM: wM } : {}),
+            }
+          : q,
+      ),
+    );
+  };
+
+  const handleQueueCardRotate = (fileName: string, deltaRad: number) => {
+    const grp = glbGroupMapRef.current.get(fileName);
+    if (!grp) return;
+    const prevYaw = typeof grp.userData?.yawOffsetRad === 'number' ? grp.userData.yawOffsetRad : 0;
+    let nextYaw = (prevYaw + deltaRad) % (Math.PI * 2);
+    if (nextYaw < 0) nextYaw += Math.PI * 2;
+    // Snap near right angles cleanly
+    nextYaw = Math.round(nextYaw / (Math.PI / 2)) * (Math.PI / 2);
+    if (nextYaw >= Math.PI * 2 - 1e-4) nextYaw = 0;
+
+    setRuntimeYawOffset(fileName, nextYaw);
+    const setYawFn = grp.userData?.setYawOffset as ((rad: number) => void) | undefined;
+    if (setYawFn) setYawFn(nextYaw);
+    const b = measureObjectBoundsM(grp);
+    const spec = resolveRealWorldSizeSpec(fileName);
+    const cat = (grp.userData?.category as GlbAssetCategory | undefined) ?? inferGlbCategory(fileName);
+
+    upsertLocalModelsManifestEntry(fileName, {
+      fileName,
+      yawOffset: nextYaw,
+      targetMeters: spec.sizeM,
+      axis: spec.axis,
+      category: cat,
+      updatedAt: Date.now(),
+    });
+
+    if (importedGlbName === fileName) {
+      setInspectorBoundsM({ heightM: b.heightM, lengthM: b.lengthM, widthM: b.widthM });
+      const cur = sceneRef.current;
+      if (cur) frameInspectorCamera(cur.camera, cur.controls, grp, monumentalAngle ? 0.24 : 0.42);
+    }
+
+    setGlbQueue((prev) =>
+      prev.map((q) =>
+        q.fileName === fileName
+          ? { ...q, yawOffsetRad: nextYaw, heightM: b.heightM, lengthM: b.lengthM, widthM: b.widthM }
+          : q,
+      ),
+    );
+  };
+
+  const handleRemoveQueuedGlb = (fileName: string) => {
+    const grp = glbGroupMapRef.current.get(fileName);
+    if (grp) {
+      grp.parent?.remove(grp);
+      disposeGlbGroup(grp);
+      glbGroupMapRef.current.delete(fileName);
+    }
+    setGlbQueue((prev) => {
+      const next = prev.filter((q) => q.fileName !== fileName);
+      if (importedGlbName === fileName) {
+        setImportedGlbName(next.length > 0 ? next[0].fileName : null);
+      }
+      return next;
+    });
+  };
+
+  const handleUploadGlbToGithub = async () => {
+    const eligible = glbQueue.filter((q) => q.sizeBytes <= MAX_GLB_UPLOAD_BYTES);
+    if (eligible.length === 0) {
+      setGithubStatus({ kind: 'err', text: 'No models under 20 MB ready to upload.' });
+      return;
+    }
+    setGithubStatus({ kind: 'busy', text: `Syncing 0/${eligible.length} to GitHub…` });
+    const items = eligible.map((q) => {
+      const parsedSize = parseFloat(q.targetSize);
+      const manifestEntry: GlbManifestEntry = {
+        fileName: q.fileName,
+        yawOffset: q.yawOffsetRad,
+        targetMeters: Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : q.lengthM || 5,
+        axis: q.axis,
+        category: q.category,
+        updatedAt: Date.now(),
+      };
+      upsertLocalModelsManifestEntry(q.fileName, manifestEntry);
+      return { fileName: q.fileName, bytes: q.bytes, manifestEntry };
+    });
+
+    const res = await uploadGlbBatchToGithub({
+      config: githubCfg,
+      items,
+      onProgress: (idx, total, fileName) => {
+        setGithubStatus({ kind: 'busy', text: `Syncing ${idx}/${total}: ${fileName}…` });
+        setGlbQueue((prev) =>
+          prev.map((q) => (q.fileName === fileName ? { ...q, uploadState: 'uploading', uploadError: undefined } : q)),
+        );
+      },
+    });
+
+    const uploadedSet = new Set(res.uploaded);
+    const failMap = new Map(res.failed.map((f) => [f.fileName, f.error]));
+    setGlbQueue((prev) =>
+      prev.map((q) =>
+        uploadedSet.has(q.fileName)
+          ? { ...q, uploadState: 'synced', uploadError: undefined }
+          : failMap.has(q.fileName)
+            ? { ...q, uploadState: 'error', uploadError: failMap.get(q.fileName) }
+            : q,
+      ),
+    );
+    setGithubStatus({ kind: res.ok ? 'ok' : 'err', text: res.message });
+  };
+
+  const handleClearImportedGlb = () => {
+    for (const grp of glbGroupMapRef.current.values()) {
+      grp.parent?.remove(grp);
+      disposeGlbGroup(grp);
+    }
+    glbGroupMapRef.current.clear();
+    setGlbQueue([]);
     setImportedGlbName(null);
     setImportedGlbError(null);
+    setGithubStatus({ kind: 'idle', text: '' });
   };
 
   // Sandbox placement helpers
@@ -1696,9 +2402,12 @@ export const StageLabPanel: React.FC<{
   };
 
   const handleLoadTacPreset = (presetId: string) => {
-    const preset = TAC_HERO_PRESETS.find((p) => p.id === presetId);
+    const preset =
+      TAC_HERO_PRESETS.find((p) => p.id === presetId) ??
+      TAC_PLAYBOOK_TEMPLATES.find((p) => p.id === presetId);
     if (!preset) return;
     setActiveTacPresetId(preset.id);
+    setActiveSavedId(null);
     setTacText(preset.script);
     const res = compileTacDsl(preset.script);
     setCompiledTac(res);
@@ -1706,6 +2415,201 @@ export const StageLabPanel: React.FC<{
     localTRef.current = 0;
     setScrubSec(0);
     setPlaying(true);
+  };
+
+  const handleLoadSavedScript = (id: string) => {
+    const entry = savedScripts.find((s) => s.id === id);
+    if (!entry) return;
+    setActiveSavedId(entry.id);
+    setActiveTacPresetId(null);
+    setScriptNameDraft(entry.name);
+    setRenamingSaved(false);
+    setTacText(entry.script);
+    const res = compileTacDsl(entry.script);
+    setCompiledTac(res);
+    setMode('command');
+    localTRef.current = 0;
+    setScrubSec(0);
+    setPlaying(true);
+  };
+
+  const handleSaveCurrentScript = (asNew: boolean) => {
+    if (!asNew && activeSavedId) {
+      setSavedScripts((prev) =>
+        prev
+          .map((s) =>
+            s.id === activeSavedId ? { ...s, script: tacText, updatedAt: Date.now() } : s,
+          )
+          .sort((a, b) => b.updatedAt - a.updatedAt),
+      );
+      setCueBundleStatus('Saved');
+      window.setTimeout(() => setCueBundleStatus(''), 1600);
+      return;
+    }
+    const defaultLabel =
+      scriptNameDraft.trim() ||
+      compiledTac.sceneId.replace(/_/g, ' ').trim() ||
+      `Reel ${savedScripts.length + 1}`;
+    const created = createSavedScript(defaultLabel, tacText);
+    setSavedScripts((prev) => [created, ...prev]);
+    setActiveSavedId(created.id);
+    setActiveTacPresetId(null);
+    setScriptNameDraft(created.name);
+    setRenamingSaved(false);
+    setCueBundleStatus('Saved new script');
+    window.setTimeout(() => setCueBundleStatus(''), 1600);
+  };
+
+  const handleRenameSavedScript = () => {
+    if (!activeSavedId) return;
+    const clean = scriptNameDraft.trim();
+    if (!clean) return;
+    setSavedScripts((prev) =>
+      prev.map((s) =>
+        s.id === activeSavedId ? { ...s, name: clean, updatedAt: Date.now() } : s,
+      ),
+    );
+    setRenamingSaved(false);
+  };
+
+  const handleDuplicateSavedScript = () => {
+    const base = savedScripts.find((s) => s.id === activeSavedId);
+    const dup = base
+      ? duplicateSavedScript({ ...base, script: tacText })
+      : createSavedScript(`${compiledTac.sceneId || 'Reel'} (Copy)`, tacText);
+    setSavedScripts((prev) => [dup, ...prev]);
+    setActiveSavedId(dup.id);
+    setScriptNameDraft(dup.name);
+    setRenamingSaved(false);
+  };
+
+  const handleDeleteSavedScript = () => {
+    if (!activeSavedId) return;
+    setSavedScripts((prev) => prev.filter((s) => s.id !== activeSavedId));
+    setActiveSavedId(null);
+    setScriptNameDraft('');
+    setRenamingSaved(false);
+  };
+
+  const handleGenerateAutoDirector = () => {
+    const { name, script } = generateAutoDirectorScript({
+      heroId: autoHeroId,
+      threatId: autoThreatId,
+      terrain: autoTerrain,
+      durationSec: autoDuration,
+    });
+    setActiveTacPresetId(null);
+    setActiveSavedId(null);
+    setScriptNameDraft(name);
+    setTacText(script);
+    const res = compileTacDsl(script);
+    setCompiledTac(res);
+    setMode('command');
+    localTRef.current = 0;
+    setScrubSec(0);
+    setPlaying(true);
+    setAutoDirOpen(false);
+    setCueBundleStatus(`Generated ${name}`);
+    window.setTimeout(() => setCueBundleStatus(''), 2200);
+  };
+
+  const handleExportAudioCues = () => {
+    const out = downloadTacAudioCuesBundle(compiledTac);
+    const note = out.usedFallbackBeats
+      ? `Downloaded cues.json + ${out.srtCount}-beat .srt starter`
+      : `Downloaded cues.json + ${out.srtCount} CALLOUT .srt captions`;
+    setCueBundleStatus(note);
+    window.setTimeout(() => setCueBundleStatus(''), 2800);
+  };
+
+  const handleApplyDaylightFix = () => {
+    const patched = tacText.replace(/MOOD\s+daylight_desert\b/i, 'MOOD golden_dusk');
+    if (patched === tacText) return;
+    setTacText(patched);
+    const res = compileTacDsl(patched);
+    setCompiledTac(res);
+    setCueBundleStatus('Switched mood to golden_dusk');
+    window.setTimeout(() => setCueBundleStatus(''), 2000);
+  };
+
+  const handleSaveThumbnailPng = () => {
+    const cur = sceneRef.current;
+    if (!cur || !cur.tacRunner || exportState.active) return;
+
+    const prevPixelRatio = cur.renderer.getPixelRatio();
+    const prevAspect = cur.camera.aspect;
+    const sizeVec = new THREE.Vector2();
+    cur.renderer.getSize(sizeVec);
+    const prevW = Math.max(2, Math.round(sizeVec.x));
+    const prevH = Math.max(2, Math.round(sizeVec.y));
+    const targetW = 1080;
+    const targetH = 1920;
+    const snapT = localTRef.current;
+
+    try {
+      cur.renderer.setPixelRatio(1);
+      cur.renderer.setSize(targetW, targetH, false);
+      cur.camera.aspect = targetW / targetH;
+      cur.camera.updateProjectionMatrix();
+
+      const f = cur.tacRunner.applyAt(snapT, cur.camera, cur.scene, {
+        hemi: cur.hemi,
+        sun: cur.sun,
+        rim: cur.rim,
+        skyDome: cur.skyDome,
+        ground: cur.ground,
+      });
+      cur.renderer.toneMappingExposure = LIGHTING_MOOD_PRESETS[f.mood].exposure;
+      cur.renderer.render(cur.scene, cur.camera);
+
+      const compCanvas = document.createElement('canvas');
+      compCanvas.width = targetW;
+      compCanvas.height = targetH;
+      const compCtx = compCanvas.getContext('2d');
+      if (compCtx) {
+        const { snapshot } = projectTacOverlaySnapshot(f, cur.camera);
+        compCtx.save();
+        compCtx.clearRect(0, 0, targetW, targetH);
+        compCtx.filter =
+          snapshot.filterCss ||
+          (snapshot.isFlir
+            ? snapshot.flirFilter || 'grayscale(1) contrast(1.16) brightness(0.76)'
+            : 'none');
+        compCtx.drawImage(cur.renderer.domElement, 0, 0, targetW, targetH);
+        compCtx.filter = 'none';
+        compCtx.restore();
+        drawTacOverlaysToCanvas(compCtx, targetW, targetH, snapshot);
+      }
+
+      const dataUrl = compCanvas.toDataURL('image/png');
+      const slug = (compiledTac.sceneId || 'tac_scene')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_|_$/g, '');
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = `${slug || 'tac_scene'}_frame_${snapT.toFixed(1)}s_1080x1920.png`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+
+      setCueBundleStatus(`Saved 1080×1920 PNG (${snapT.toFixed(1)}s)`);
+      window.setTimeout(() => setCueBundleStatus(''), 2400);
+    } finally {
+      cur.renderer.setPixelRatio(prevPixelRatio);
+      cur.renderer.setSize(prevW, prevH, false);
+      cur.camera.aspect = prevAspect;
+      cur.camera.updateProjectionMatrix();
+      const restored = cur.tacRunner.applyAt(snapT, cur.camera, cur.scene, {
+        hemi: cur.hemi,
+        sun: cur.sun,
+        rim: cur.rim,
+        skyDome: cur.skyDome,
+        ground: cur.ground,
+      });
+      cur.renderer.toneMappingExposure = LIGHTING_MOOD_PRESETS[restored.mood].exposure;
+      cur.renderer.render(cur.scene, cur.camera);
+    }
   };
 
   const handleDirectExportMp4 = async () => {
@@ -1725,10 +2629,13 @@ export const StageLabPanel: React.FC<{
     const prevW = Math.max(2, Math.round(sizeVec.x));
     const prevH = Math.max(2, Math.round(sizeVec.y));
 
-    const exportW = 720;
-    const exportH = 1280;
-    const fps = 30;
+    const isMaster = exportQuality === '1080p60';
+    const exportW = isMaster ? 1080 : 720;
+    const exportH = isMaster ? 1920 : 1280;
+    const fps = isMaster ? 60 : 30;
+    const targetBitrate = isMaster ? 16_000_000 : 8_000_000;
     const totalFrames = Math.max(1, Math.round(activeDuration * fps));
+    let encoderWarning: string | null = null;
     const activeTerrain = isCommandMode ? compiledTac.terrain : sandbox.terrain;
     const scenarioId: ScenarioId =
       activeTerrain === 'ocean'
@@ -1745,7 +2652,11 @@ export const StageLabPanel: React.FC<{
         : sandbox.title;
 
     setPlaying(false);
-    setExportState({ active: true, pct: 0, status: 'Preparing 9:16 MP4...' });
+    setExportState({
+      active: true,
+      pct: 0,
+      status: `Preparing ${exportW}x${exportH} @ ${fps}fps...`,
+    });
 
     try {
       cur.renderer.setPixelRatio(1);
@@ -1772,7 +2683,11 @@ export const StageLabPanel: React.FC<{
         cameraMode: 'PAN_CLASH',
         autoCaptured: false,
         fps,
+        videoBitsPerSecond: targetBitrate,
         totalFrames,
+        onWarning: (w) => {
+          encoderWarning = w;
+        },
         stepAndRenderFrame: (fixedDt) => {
           if (isCommandMode && cur.tacRunner) {
             const f = cur.tacRunner.applyAt(recT, cur.camera, cur.scene, {
@@ -1782,14 +2697,15 @@ export const StageLabPanel: React.FC<{
               skyDome: cur.skyDome,
               ground: cur.ground,
             });
+            cur.renderer.toneMappingExposure = LIGHTING_MOOD_PRESETS[f.mood].exposure;
             cur.renderer.render(cur.scene, cur.camera);
             if (compCtx) {
               const { snapshot } = projectTacOverlaySnapshot(f, cur.camera);
               compCtx.save();
               compCtx.clearRect(0, 0, exportW, exportH);
-              compCtx.filter = snapshot.isFlir
-                ? 'grayscale(1) contrast(1.48) brightness(1.06)'
-                : 'none';
+              compCtx.filter = snapshot.filterCss || (snapshot.isFlir
+                ? (snapshot.flirFilter || 'grayscale(1) contrast(1.16) brightness(0.76)')
+                : 'none');
               compCtx.drawImage(cur.renderer.domElement, 0, 0, exportW, exportH);
               compCtx.filter = 'none';
               compCtx.restore();
@@ -1868,10 +2784,24 @@ export const StageLabPanel: React.FC<{
       a.click();
       document.body.removeChild(a);
 
+      // Auto-download full JSON cue sheet alongside MP4 in Command Console
+      if (isCommandMode) {
+        const cueJson = buildTacSfxCuesJson(compiledTac);
+        const cueBlob = new Blob([cueJson], { type: 'application/json' });
+        const cueUrl = URL.createObjectURL(cueBlob);
+        const ca = document.createElement('a');
+        ca.href = cueUrl;
+        ca.download = `${slug || 'tac_scene'}_cues.json`;
+        document.body.appendChild(ca);
+        ca.click();
+        document.body.removeChild(ca);
+        window.setTimeout(() => URL.revokeObjectURL(cueUrl), 3000);
+      }
+
       setExportState({
         active: false,
         pct: 100,
-        status: `Saved .${clip.extension.toUpperCase()} (${(clip.sizeBytes / 1024 / 1024).toFixed(1)} MB)`,
+        status: `Saved ${exportW}x${exportH}@${fps} .${clip.extension.toUpperCase()} (${(clip.sizeBytes / 1024 / 1024).toFixed(1)} MB)${encoderWarning ? ` — ${encoderWarning}` : ''}`,
       });
       window.setTimeout(() => {
         setExportState((s) => (s.active ? s : { active: false, pct: 0, status: '' }));
@@ -1945,6 +2875,17 @@ export const StageLabPanel: React.FC<{
               }`}
             >
               Command Console
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('layout')}
+              className={`px-2.5 py-1 transition ${
+                mode === 'layout'
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-slate-900 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              Layout
             </button>
             <button
               type="button"
@@ -2067,6 +3008,16 @@ export const StageLabPanel: React.FC<{
                     ? 'Copy Failed'
                     : 'Copy Stage JSON'}
               </button>
+              <select
+                value={exportQuality}
+                onChange={(e) => setExportQuality(e.target.value as '720p30' | '1080p60')}
+                disabled={exportState.active}
+                title="Export resolution and frame rate"
+                className="text-[11px] bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-slate-200 disabled:opacity-50"
+              >
+                <option value="1080p60">1080p60 (Master)</option>
+                <option value="720p30">720p30 (Fast)</option>
+              </select>
               <button
                 type="button"
                 onClick={exportState.active ? () => exportCancelRef.current?.() : handleDirectExportMp4}
@@ -2123,6 +3074,16 @@ export const StageLabPanel: React.FC<{
               >
                 Paste SceneScript (3-12 scenes)
               </button>
+              <select
+                value={exportQuality}
+                onChange={(e) => setExportQuality(e.target.value as '720p30' | '1080p60')}
+                disabled={exportState.active}
+                title="Export resolution and frame rate"
+                className="text-[11px] bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-slate-200 disabled:opacity-50"
+              >
+                <option value="1080p60">1080p60 (Master)</option>
+                <option value="720p30">720p30 (Fast)</option>
+              </select>
               <button
                 type="button"
                 onClick={exportState.active ? () => exportCancelRef.current?.() : handleDirectExportMp4}
@@ -2492,6 +3453,7 @@ export const StageLabPanel: React.FC<{
             ref={glbInputRef}
             type="file"
             accept=".glb,.gltf"
+            multiple
             onChange={handleImportGlbFile}
             className="hidden"
           />
@@ -2499,22 +3461,105 @@ export const StageLabPanel: React.FC<{
             type="button"
             onClick={() => glbInputRef.current?.click()}
             className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 border border-emerald-400/70 text-white font-semibold"
-            title="Preview any local Sketchfab CC BY .glb model with cel-ink shading"
+            title="Select one or more .glb models (auto-sanitized to snake_case)"
           >
             Import .glb
           </button>
-          {importedGlbName && (
+          {glbQueue.length > 0 && (
             <button
               type="button"
               onClick={handleClearImportedGlb}
               className="px-2 py-1 rounded bg-slate-800 border border-emerald-500/40 text-emerald-200 hover:bg-slate-700"
-              title="Clear imported .glb and return to catalog"
+              title="Clear all queued .glb models and return to catalog"
             >
-              {importedGlbName} ×
+              Clear Queue ({glbQueue.length}) ×
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setGithubPanelOpen((v) => !v)}
+            className={`px-2 py-1 rounded border text-[11px] font-medium ${
+              githubPanelOpen
+                ? 'bg-sky-900/70 border-sky-400/70 text-sky-100'
+                : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+            }`}
+            title="Configure GitHub Sync for auto-committing uploaded .glb models + models_manifest.json"
+          >
+            GitHub Sync {githubPanelOpen ? '▾' : '▸'}
+          </button>
+          {glbQueue.length > 0 && githubCfg.pat.trim().length > 0 && (
+            <button
+              type="button"
+              disabled={githubStatus.kind === 'busy'}
+              onClick={() => void handleUploadGlbToGithub()}
+              className="px-2.5 py-1 rounded bg-sky-700 hover:bg-sky-600 disabled:opacity-60 border border-sky-400/70 text-white font-semibold"
+              title="Upload all valid GLBs (<=20 MB) and commit updated models_manifest.json"
+            >
+              {githubStatus.kind === 'busy'
+                ? 'Syncing…'
+                : `Sync All to GitHub (${glbQueue.filter((q) => q.sizeBytes <= MAX_GLB_UPLOAD_BYTES).length})`}
             </button>
           )}
           {importedGlbError && (
             <span className="text-[11px] text-rose-300">{importedGlbError}</span>
+          )}
+          {githubStatus.text && (
+            <span
+              className={`text-[11px] ${
+                githubStatus.kind === 'err'
+                  ? 'text-rose-300'
+                  : githubStatus.kind === 'ok'
+                    ? 'text-emerald-300'
+                    : 'text-sky-200'
+              }`}
+            >
+              {githubStatus.text}
+            </span>
+          )}
+
+          {!blastDemo && (
+            <div
+              className="flex flex-wrap items-center gap-1.5 px-2 py-0.5 rounded bg-slate-950/90 border border-slate-700/80 text-[11px]"
+              title="Real-world size readout & persistent calibration (1 Three.js unit = 1 meter)"
+            >
+              <span className="font-mono text-emerald-300 whitespace-nowrap">
+                H:{inspectorBoundsM.heightM.toFixed(1)}m | L:{inspectorBoundsM.lengthM.toFixed(1)}m | W:{inspectorBoundsM.widthM.toFixed(1)}m
+              </span>
+              <span className="text-slate-600">|</span>
+              <label className="flex items-center gap-1 text-slate-300 whitespace-nowrap">
+                <span>Target Size (m)</span>
+                <input
+                  type="number"
+                  min={0.1}
+                  max={500}
+                  step={0.1}
+                  value={calTargetInput}
+                  onChange={(e) => applyInspectorCalibration(e.target.value, calAxis)}
+                  className="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"
+                />
+              </label>
+              <select
+                value={calAxis}
+                onChange={(e) =>
+                  applyInspectorCalibration(calTargetInput, e.target.value as SizeMeasureAxis)
+                }
+                className="bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-slate-200"
+                title="Calibration axis"
+              >
+                <option value="height">Height</option>
+                <option value="length">Length</option>
+              </select>
+              {calSource === 'calibration' && (
+                <button
+                  type="button"
+                  onClick={handleResetInspectorCalibration}
+                  className="px-1 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-amber-300"
+                  title="Reset custom size calibration back to default"
+                >
+                  ↺
+                </button>
+              )}
+            </div>
           )}
 
           <label className="flex items-center gap-1.5 text-amber-200" title="Explode parts outward (0-100%)">
@@ -2539,6 +3584,179 @@ export const StageLabPanel: React.FC<{
             />
             Low-Angle Tilt
           </label>
+
+          {githubPanelOpen && (
+            <div className="w-full mt-1.5 pt-2 border-t border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
+              <label className="flex flex-col gap-0.5 text-slate-400">
+                <span>Repository (owner/repo)</span>
+                <input
+                  type="text"
+                  value={githubCfg.repo}
+                  onChange={(e) => updateGithubCfg({ repo: e.target.value })}
+                  placeholder="owner/repo"
+                  className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-100"
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-slate-400">
+                <span>Branch</span>
+                <input
+                  type="text"
+                  value={githubCfg.branch}
+                  onChange={(e) => updateGithubCfg({ branch: e.target.value })}
+                  placeholder="ai-studio"
+                  className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-100"
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-slate-400">
+                <span>Models Folder</span>
+                <input
+                  type="text"
+                  value={githubCfg.folder}
+                  onChange={(e) => updateGithubCfg({ folder: e.target.value })}
+                  placeholder="public/models"
+                  className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-100"
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-slate-400">
+                <span>GitHub Token (local only)</span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={githubCfg.pat}
+                  onChange={(e) => updateGithubCfg({ pat: e.target.value })}
+                  placeholder="github_pat_..."
+                  className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-100"
+                />
+              </label>
+            </div>
+          )}
+
+          {/* Batch GLB Upload Readiness Cards */}
+          {glbQueue.length > 0 && (
+            <div className="w-full mt-1.5 pt-2 border-t border-slate-800 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+              {glbQueue.map((item) => {
+                const mb = item.sizeBytes / (1024 * 1024);
+                const sizeTone =
+                  item.sizeBytes > MAX_GLB_UPLOAD_BYTES
+                    ? 'bg-rose-950/80 border-rose-500/60 text-rose-200'
+                    : mb >= 10
+                      ? 'bg-amber-950/80 border-amber-500/60 text-amber-200'
+                      : 'bg-emerald-950/80 border-emerald-500/60 text-emerald-200';
+                const isActive = importedGlbName === item.fileName;
+                const yawDeg = Math.round((item.yawOffsetRad * 180) / Math.PI) % 360;
+                return (
+                  <div
+                    key={item.id}
+                    className={`rounded border p-2 flex flex-col gap-1.5 text-[11px] transition-colors ${
+                      isActive
+                        ? 'bg-slate-950 border-emerald-400/80'
+                        : 'bg-slate-950/60 border-slate-700/80'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBlastDemo(false);
+                          setMode('inspector');
+                          setImportedGlbName(item.fileName);
+                        }}
+                        className="font-mono font-semibold text-left truncate text-slate-100 hover:text-emerald-300"
+                        title={`Preview ${item.fileName} (from ${item.originalName})`}
+                      >
+                        {item.fileName}
+                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${sizeTone}`}>
+                          {mb.toFixed(1)} MB{item.sizeBytes > MAX_GLB_UPLOAD_BYTES ? ' ✕' : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveQueuedGlb(item.fileName)}
+                          className="px-1 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+                          title="Remove from queue"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                      <span className="font-mono text-emerald-300">
+                        H:{item.heightM.toFixed(1)} | L:{item.lengthM.toFixed(1)} | W:{item.widthM.toFixed(1)}m
+                      </span>
+                      <span className="text-slate-400">
+                        {item.clipCount} clip{item.clipCount === 1 ? '' : 's'} • {item.category}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <label className="flex items-center gap-1 text-slate-300">
+                        <span className="text-[10px] text-slate-400">Target</span>
+                        <input
+                          type="number"
+                          min={0.1}
+                          max={500}
+                          step={0.1}
+                          value={item.targetSize}
+                          onChange={(e) => handleQueueCardCalibration(item.fileName, e.target.value, item.axis)}
+                          className="w-14 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 font-mono text-[10px] text-slate-100"
+                        />
+                      </label>
+                      <select
+                        value={item.axis}
+                        onChange={(e) =>
+                          handleQueueCardCalibration(
+                            item.fileName,
+                            item.targetSize,
+                            e.target.value as SizeMeasureAxis,
+                          )
+                        }
+                        className="bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-[10px] text-slate-200"
+                      >
+                        <option value="length">L</option>
+                        <option value="height">H</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => handleQueueCardRotate(item.fileName, Math.PI / 2)}
+                        className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[10px] text-sky-200"
+                        title="Rotate model 90° clockwise to match FRONT (+X) floor arrow"
+                      >
+                        Rotate 90°
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleQueueCardRotate(item.fileName, Math.PI)}
+                        className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[10px] text-sky-200"
+                        title="Flip model 180° to match FRONT (+X) floor arrow"
+                      >
+                        Flip 180°
+                      </button>
+                      <span className="font-mono text-[10px] text-slate-400 ml-auto">{yawDeg}°</span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                      <span className="text-slate-400 truncate">
+                        Rig: {item.autoRigParts.length > 0 ? item.autoRigParts.join(', ') : 'none'}
+                      </span>
+                      {item.uploadState === 'synced' && (
+                        <span className="text-emerald-400 font-semibold">Synced</span>
+                      )}
+                      {item.uploadState === 'uploading' && (
+                        <span className="text-sky-300">Uploading…</span>
+                      )}
+                      {item.uploadState === 'error' && (
+                        <span className="text-rose-300 truncate" title={item.uploadError}>
+                          Failed
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -2861,9 +4079,27 @@ export const StageLabPanel: React.FC<{
             : 'flex flex-1 min-h-0 flex-col overflow-hidden'
         }
       >
-        {/* Viewport Column */}
+        {mode === 'layout' && (
+          <BaseLayoutTab
+            scriptText={tacText}
+            onApplyScript={(nextScript) => {
+              setTacText(nextScript);
+              setActiveTacPresetId(null);
+              const res = compileTacDsl(nextScript);
+              setCompiledTac(res);
+              setMode('command');
+              localTRef.current = 0;
+              setScrubSec(0);
+              setPlaying(true);
+              setCueBundleStatus('Applied Base Layout to script');
+              window.setTimeout(() => setCueBundleStatus(''), 2400);
+            }}
+          />
+        )}
+
+        {/* Viewport Column (kept mounted when Layout tab is active so WebGL never reloads) */}
         <div
-          className={`flex flex-col min-w-0 bg-[#060d14] ${
+          className={`${mode === 'layout' ? 'hidden' : 'flex'} flex-col min-w-0 bg-[#060d14] ${
             mode === 'command'
               ? 'lg:h-full lg:min-h-0 overflow-hidden'
               : 'flex-1 min-h-0 overflow-hidden'
@@ -2887,8 +4123,8 @@ export const StageLabPanel: React.FC<{
                 ref={mountRef}
                 className="w-full h-full"
                 style={
-                  mode === 'command' && tacOverlay.isFlir
-                    ? { filter: 'grayscale(1) contrast(1.48) brightness(1.06)' }
+                  mode === 'command' && (tacOverlay.filterCss || tacOverlay.isFlir)
+                    ? { filter: tacOverlay.filterCss || tacOverlay.flirFilter || 'grayscale(1) contrast(1.16) brightness(0.76)' }
                     : undefined
                 }
               />
@@ -2967,25 +4203,25 @@ export const StageLabPanel: React.FC<{
               />
             )}
 
-            {/* YouTube Shorts Safe Zone Overlay (only in Advanced mode) */}
-            {advancedOpen && showSafeZone && (
+            {/* Faint Non-Exported YouTube Shorts Safe Zone Overlay (MarginV=315 ~ 24.6% bottom + 14% right rail) */}
+            {showSafeZone && (
               <div className="pointer-events-none absolute inset-0 z-20">
-                <div className="absolute inset-x-0 top-0 h-[10%] border-b border-dashed border-rose-400/75 bg-rose-500/10 flex items-end justify-center pb-0.5">
-                  <span className="font-mono text-[9px] font-semibold text-rose-300/90">
+                <div className="absolute inset-x-0 top-0 h-[10%] border-b border-dashed border-rose-400/70 bg-rose-500/10 flex items-end justify-center pb-0.5">
+                  <span className="font-mono text-[9px] font-semibold text-rose-200/85">
                     YT TOP HUD (10%)
                   </span>
                 </div>
-                <div className="absolute inset-x-0 bottom-0 h-[22%] border-t border-dashed border-rose-400/75 bg-rose-500/10 flex items-start justify-center pt-1">
-                  <span className="font-mono text-[9px] font-semibold text-rose-300/90">
-                    YT CAPTIONS &amp; TITLE (22%)
+                <div className="absolute inset-x-0 bottom-0 h-[24.6%] border-t border-dashed border-rose-400/75 bg-rose-500/10 flex items-start justify-center pt-1">
+                  <span className="font-mono text-[9px] font-semibold text-rose-200/90">
+                    YT CAPTIONS SAFE ZONE (MarginV=315)
                   </span>
                 </div>
-                <div className="absolute top-[10%] right-0 bottom-[22%] w-[14%] border-l border-dashed border-rose-400/75 bg-rose-500/10 flex items-center justify-center">
-                  <span className="-rotate-90 font-mono text-[9px] font-semibold whitespace-nowrap text-rose-300/90">
-                    LIKE / SHARE (14%)
+                <div className="absolute top-[10%] right-0 bottom-[24.6%] w-[14%] border-l border-dashed border-rose-400/70 bg-rose-500/10 flex items-center justify-center">
+                  <span className="-rotate-90 font-mono text-[9px] font-semibold whitespace-nowrap text-rose-200/85">
+                    ICON RAIL (14%)
                   </span>
                 </div>
-                <div className="absolute top-[10%] right-[14%] bottom-[22%] left-0 border border-dashed border-cyan-300/55">
+                <div className="absolute top-[10%] right-[14%] bottom-[24.6%] left-0 border border-dashed border-cyan-300/50">
                   <span className="absolute bottom-1 left-1.5 font-mono text-[9px] text-cyan-200/80">
                     CLEAR ACTION ZONE
                   </span>
@@ -2996,10 +4232,18 @@ export const StageLabPanel: React.FC<{
 
           {/* Command Console Timeline Bar (Play/Pause + 0..durationSec scrubber, NO 12s cap) */}
           {mode === 'command' && (
-            <div className="flex items-center gap-3 px-3 py-2 border-t border-slate-800 bg-slate-950 text-xs shrink-0">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3 px-3 py-2 border-t border-slate-800 bg-slate-950 text-xs shrink-0">
               <button
                 type="button"
-                onClick={() => setPlaying((p) => !p)}
+                onClick={() => {
+                  setPlaying((p) => {
+                    if (!p && localTRef.current >= compiledTac.durationSec - 0.01) {
+                      localTRef.current = 0;
+                      setScrubSec(0);
+                    }
+                    return !p;
+                  });
+                }}
                 className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold shrink-0"
               >
                 {playing ? 'Pause' : 'Play'}
@@ -3017,11 +4261,20 @@ export const StageLabPanel: React.FC<{
                   setScrubSec(val);
                 }}
                 aria-label="Command Console timeline scrubber"
-                className="flex-1 accent-cyan-400 cursor-pointer"
+                className="flex-1 min-w-[120px] accent-cyan-400 cursor-pointer"
               />
-              <span className="w-24 text-right font-mono text-slate-300 tabular-nums shrink-0">
-                {scrubSec.toFixed(1)}s / {compiledTac.durationSec.toFixed(1)}s
+              <span className="text-right font-mono text-slate-300 tabular-nums whitespace-nowrap shrink-0">
+                {`${String(Math.floor(scrubSec / 60)).padStart(2, '0')}:${(scrubSec % 60).toFixed(1).padStart(4, '0')} / ${String(Math.floor(compiledTac.durationSec / 60)).padStart(2, '0')}:${(compiledTac.durationSec % 60).toFixed(1).padStart(4, '0')}`}
               </span>
+              <button
+                type="button"
+                onClick={handleSaveThumbnailPng}
+                disabled={exportState.active}
+                title="Download exact paused frame as a crisp 1080×1920 PNG cover thumbnail"
+                className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-semibold whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                Save Frame
+              </button>
             </div>
           )}
 
@@ -3129,7 +4382,34 @@ export const StageLabPanel: React.FC<{
               <span className="text-xs font-semibold tracking-wide text-slate-200">
                 Command Console
               </span>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  value={TAC_PLAYBOOK_TEMPLATES.some((p) => p.id === activeTacPresetId) ? activeTacPresetId ?? '' : ''}
+                  onChange={(e) => {
+                    if (e.target.value) handleLoadTacPreset(e.target.value);
+                  }}
+                  aria-label="Playbook Templates"
+                  className="px-2 py-1 rounded text-[11px] font-semibold border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800"
+                >
+                  <option value="">Templates…</option>
+                  {TAC_PLAYBOOK_TEMPLATES.map((tpl) => (
+                    <option key={tpl.id} value={tpl.id}>
+                      {tpl.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setLocalSafeZone((v) => !v)}
+                  className={`px-2 py-1 rounded text-[11px] font-semibold border transition ${
+                    showSafeZone
+                      ? 'bg-rose-900/70 text-rose-100 border-rose-400/80'
+                      : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
+                  }`}
+                  title="Toggle non-exported YouTube Shorts safe-zone guide overlay"
+                >
+                  Safe Zone
+                </button>
                 <button
                   type="button"
                   onClick={() => setMobileScriptOpen((v) => !v)}
@@ -3197,11 +4477,31 @@ export const StageLabPanel: React.FC<{
                 </button>
                 <button
                   type="button"
+                  onClick={handleExportAudioCues}
+                  title="Download standalone .json SFX cues + .srt caption starter from CALLOUT timestamps"
+                  className="px-2 py-1 rounded text-[11px] font-semibold border border-cyan-500/70 bg-cyan-950/70 text-cyan-100 hover:bg-cyan-900/80 transition"
+                >
+                  Audio Cues (.json/.srt)
+                </button>
+                <select
+                  value={exportQuality}
+                  onChange={(e) => setExportQuality(e.target.value as '720p30' | '1080p60')}
+                  disabled={exportState.active}
+                  title="Export resolution and frame rate"
+                  className="text-[11px] bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-slate-200 disabled:opacity-50"
+                >
+                  <option value="1080p60">1080p60 (Master)</option>
+                  <option value="720p30">720p30 (Fast)</option>
+                </select>
+                <button
+                  type="button"
                   onClick={exportState.active ? () => exportCancelRef.current?.() : handleDirectExportMp4}
                   className={`px-2.5 py-1 rounded text-xs font-semibold border transition ${
                     exportState.active
                       ? 'bg-amber-600 hover:bg-amber-500 text-white border-amber-400'
-                      : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
+                      : preFlightReport.errorCount > 0
+                        ? 'bg-amber-700 hover:bg-amber-600 text-white border-amber-400'
+                        : 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400'
                   }`}
                 >
                   {exportState.active ? `Cancel (${exportState.pct}%)` : 'Export MP4'}
@@ -3220,9 +4520,280 @@ export const StageLabPanel: React.FC<{
               </div>
             </div>
 
-            {exportState.status && (
+            {(exportState.status || cueBundleStatus) && (
               <div className="text-[11px] font-mono text-emerald-300 shrink-0">
-                {exportState.status}
+                {exportState.status || cueBundleStatus}
+              </div>
+            )}
+
+            {/* Quick Mobile Reel Workflow Bar: Saved Scripts + Auto-Director + Pre-Flight */}
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSavedOpen((v) => !v)}
+                className={`px-2 py-1 rounded text-[11px] font-semibold border transition ${
+                  savedOpen
+                    ? 'bg-indigo-700/80 text-white border-indigo-400'
+                    : 'bg-slate-900 text-slate-200 border-slate-700 hover:bg-slate-800'
+                }`}
+              >
+                Saved Scripts ({savedScripts.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setAutoDirOpen((v) => !v)}
+                className={`px-2 py-1 rounded text-[11px] font-semibold border transition ${
+                  autoDirOpen
+                    ? 'bg-amber-600/80 text-white border-amber-300'
+                    : 'bg-slate-900 text-amber-200 border-amber-500/50 hover:bg-slate-800'
+                }`}
+              >
+                Auto-Director
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreFlightOpen((v) => !v)}
+                className={`px-2 py-1 rounded text-[11px] font-semibold border transition flex items-center gap-1.5 ${
+                  preFlightReport.errorCount > 0
+                    ? 'bg-rose-950/80 text-rose-200 border-rose-500/80'
+                    : preFlightReport.warnCount > 0
+                      ? 'bg-amber-950/80 text-amber-200 border-amber-500/70'
+                      : 'bg-emerald-950/70 text-emerald-200 border-emerald-500/60'
+                }`}
+              >
+                <span>Pre-Flight</span>
+                <span className="font-mono text-[10px]">
+                  {glbProbing
+                    ? 'checking…'
+                    : preFlightReport.errorCount > 0
+                      ? `${preFlightReport.errorCount} err${preFlightReport.warnCount > 0 ? ` · ${preFlightReport.warnCount} warn` : ''}`
+                      : preFlightReport.warnCount > 0
+                        ? `${preFlightReport.warnCount} warn`
+                        : 'Ready'}
+                </span>
+              </button>
+            </div>
+
+            {/* 1) Saved Scripts Drawer (localStorage) */}
+            {savedOpen && (
+              <div className="flex flex-col gap-1.5 rounded border border-indigo-500/40 bg-slate-900/90 p-2 text-[11px] shrink-0">
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={activeSavedId ?? ''}
+                    onChange={(e) => {
+                      if (e.target.value) handleLoadSavedScript(e.target.value);
+                    }}
+                    aria-label="Load saved script"
+                    className="flex-1 min-w-0 px-2 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
+                  >
+                    <option value="">
+                      {savedScripts.length === 0 ? 'No saved scripts yet' : 'Select saved script…'}
+                    </option>
+                    {savedScripts.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => handleSaveCurrentScript(false)}
+                    className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shrink-0"
+                  >
+                    {activeSavedId ? 'Update' : 'Save'}
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={scriptNameDraft}
+                    onChange={(e) => setScriptNameDraft(e.target.value)}
+                    placeholder={activeSavedId ? 'Rename active script…' : 'New script name…'}
+                    aria-label="Script name"
+                    className="flex-1 min-w-[120px] px-2 py-1 rounded bg-slate-950 border border-slate-700 text-slate-100 placeholder-slate-500 outline-none focus:border-indigo-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleSaveCurrentScript(true)}
+                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-semibold"
+                  >
+                    Save New
+                  </button>
+                  {activeSavedId && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (renamingSaved) {
+                            handleRenameSavedScript();
+                          } else {
+                            const cur = savedScripts.find((s) => s.id === activeSavedId);
+                            setScriptNameDraft(cur?.name ?? '');
+                            setRenamingSaved(true);
+                          }
+                        }}
+                        className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-cyan-200 font-semibold"
+                      >
+                        {renamingSaved ? 'Apply Name' : 'Rename'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDuplicateSavedScript}
+                        className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-semibold"
+                      >
+                        Duplicate
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDeleteSavedScript}
+                        className="px-2 py-1 rounded bg-rose-950/80 hover:bg-rose-900 border border-rose-700 text-rose-200 font-semibold"
+                      >
+                        Delete
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* 2) Shot List Auto-Director Drawer */}
+            {autoDirOpen && (
+              <div className="flex flex-col gap-2 rounded border border-amber-500/40 bg-slate-900/90 p-2 text-[11px] shrink-0">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <label className="flex flex-col gap-0.5 text-slate-400">
+                    <span>Hero</span>
+                    <select
+                      value={autoHeroId}
+                      onChange={(e) => setAutoHeroId(e.target.value)}
+                      className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-100"
+                    >
+                      {AUTO_DIRECTOR_HEROES.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {h.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-0.5 text-slate-400">
+                    <span>Threat</span>
+                    <select
+                      value={autoThreatId}
+                      onChange={(e) => setAutoThreatId(e.target.value)}
+                      className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-100"
+                    >
+                      {AUTO_DIRECTOR_THREATS.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-0.5 text-slate-400">
+                    <span>Terrain</span>
+                    <select
+                      value={autoTerrain}
+                      onChange={(e) =>
+                        setAutoTerrain(e.target.value as (typeof AUTO_DIRECTOR_TERRAINS)[number]['id'])
+                      }
+                      className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-100"
+                    >
+                      {AUTO_DIRECTOR_TERRAINS.map((tr) => (
+                        <option key={tr.id} value={tr.id}>
+                          {tr.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="flex flex-col gap-0.5 text-slate-400">
+                    <span>Duration</span>
+                    <div className="grid grid-cols-3 gap-1">
+                      {([26, 38, 50] as const).map((d) => (
+                        <button
+                          key={d}
+                          type="button"
+                          onClick={() => setAutoDuration(d)}
+                          className={`py-1 rounded border font-mono font-semibold ${
+                            autoDuration === d
+                              ? 'bg-amber-600/80 text-white border-amber-300'
+                              : 'bg-slate-950 text-slate-300 border-slate-700 hover:bg-slate-800'
+                          }`}
+                        >
+                          {d}s
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleGenerateAutoDirector}
+                  className="w-full py-1.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-semibold transition"
+                >
+                  Generate {autoDuration}s Shot List &amp; Run
+                </button>
+              </div>
+            )}
+
+            {/* 3) Pre-Flight Check Panel */}
+            {preFlightOpen && (
+              <div className="flex flex-col gap-1.5 rounded border border-slate-700 bg-black/70 p-2 text-[11px] font-mono shrink-0">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] uppercase tracking-wider text-slate-300">
+                    Pre-Flight Check · {preFlightReport.checkedGlbs} GLB{preFlightReport.checkedGlbs === 1 ? '' : 's'}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {preFlightReport.issues.some((i) => i.category === 'flir') && (
+                      <button
+                        type="button"
+                        onClick={handleApplyDaylightFix}
+                        className="px-1.5 py-0.5 rounded bg-amber-700/80 hover:bg-amber-600 text-white text-[10px]"
+                      >
+                        Fix MOOD → dusk
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearGlbProbeCache();
+                        setGlbProbeTick((n) => n + 1);
+                      }}
+                      className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 text-[10px]"
+                    >
+                      Re-check
+                    </button>
+                  </div>
+                </div>
+                {preFlightReport.issues.length === 0 ? (
+                  <div className="text-emerald-300">
+                    All checks passed: in-bounds, no overlapping FLY_TO, GLBs verified, FLIR exposure clean.
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-1 max-h-36 overflow-y-auto">
+                    {preFlightReport.issues.map((issue) => (
+                      <button
+                        key={issue.id}
+                        type="button"
+                        onClick={() => {
+                          if (issue.t !== undefined) {
+                            setPlaying(false);
+                            localTRef.current = issue.t;
+                            setScrubSec(issue.t);
+                          }
+                        }}
+                        className={`text-left px-1.5 py-1 rounded border transition ${
+                          issue.severity === 'error'
+                            ? 'bg-rose-950/60 border-rose-700/60 text-rose-200 hover:bg-rose-900/60'
+                            : 'bg-amber-950/50 border-amber-700/50 text-amber-200 hover:bg-amber-900/50'
+                        }`}
+                      >
+                        <span className="font-bold uppercase mr-1.5">
+                          [{issue.category}]
+                        </span>
+                        <span>{issue.message}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 

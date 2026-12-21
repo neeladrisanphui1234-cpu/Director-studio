@@ -43,45 +43,45 @@ export const LIGHTING_MOOD_PRESETS: Record<LightingMoodId, LightingMoodPreset> =
     id: 'daylight_desert',
     label: 'Daylight Desert',
     swatchHex: '#d9c2a0',
-    skyTopHex: 0x2f6fa3,
-    skyMidHex: 0x7cb0d8,
-    skyHorizonHex: 0xd9c2a0,
-    horizonGlowHex: 0xfbe2b2,
-    fogHex: 0xd9c2a0,
-    fogDensity: 0.0115,
+    skyTopHex: 0x2a669a,
+    skyMidHex: 0x76acd6,
+    skyHorizonHex: 0xdcc4a2,
+    horizonGlowHex: 0xfbe5ba,
+    fogHex: 0xdcc4a2,
+    fogDensity: 0.011,
     hemiSkyHex: 0xe6f2ff,
-    hemiGroundHex: 0x7c6244,
-    hemiIntensity: 1.24,
-    keyHex: 0xfff1d4,
-    keyIntensity: 2.25,
-    keyPos: [16, 26, 14],
+    hemiGroundHex: 0x8a6d4b,
+    hemiIntensity: 1.3,
+    keyHex: 0xfff2d8,
+    keyIntensity: 2.35,
+    keyPos: [18, 28, 16],
     rimHex: 0x9cd4ff,
     rimIntensity: 1.05,
-    rimPos: [-16, 10, -22],
+    rimPos: [-16, 11, -22],
     groundTintHex: 0xb99d73,
-    exposure: 1.08,
+    exposure: 1.02,
   },
   golden_dusk: {
     id: 'golden_dusk',
     label: 'Golden Dusk',
     swatchHex: '#d48555',
-    skyTopHex: 0x1c2748,
-    skyMidHex: 0x6b4b69,
-    skyHorizonHex: 0xd48555,
+    skyTopHex: 0x1a2648,
+    skyMidHex: 0x6c4868,
+    skyHorizonHex: 0xd88754,
     horizonGlowHex: 0xffc67d,
-    fogHex: 0xd48555,
-    fogDensity: 0.0128,
-    hemiSkyHex: 0xffcfa3,
-    hemiGroundHex: 0x3b2c3a,
-    hemiIntensity: 1.18,
-    keyHex: 0xffd08f,
-    keyIntensity: 2.15,
-    keyPos: [-18, 12, 16],
-    rimHex: 0x8cc6ff,
-    rimIntensity: 1.25,
-    rimPos: [18, 11, -24],
+    fogHex: 0xd88754,
+    fogDensity: 0.0124,
+    hemiSkyHex: 0xffd2a8,
+    hemiGroundHex: 0x4b3542,
+    hemiIntensity: 1.26,
+    keyHex: 0xffcb84,
+    keyIntensity: 2.25,
+    keyPos: [-20, 13, 18],
+    rimHex: 0x84c4ff,
+    rimIntensity: 1.35,
+    rimPos: [18, 12, -24],
     groundTintHex: 0x8e725b,
-    exposure: 1.1,
+    exposure: 1.06,
   },
   night_tracer: {
     id: 'night_tracer',
@@ -92,18 +92,18 @@ export const LIGHTING_MOOD_PRESETS: Record<LightingMoodId, LightingMoodPreset> =
     skyHorizonHex: 0x1d315c,
     horizonGlowHex: 0x3f6aa8,
     fogHex: 0x1d315c,
-    fogDensity: 0.013,
-    hemiSkyHex: 0x91bff2,
-    hemiGroundHex: 0x263852,
-    hemiIntensity: 1.32,
-    keyHex: 0xd4e8ff,
-    keyIntensity: 2.05,
-    keyPos: [-14, 22, 16],
+    fogDensity: 0.0126,
+    hemiSkyHex: 0x96c4f8,
+    hemiGroundHex: 0x263a5a,
+    hemiIntensity: 1.38,
+    keyHex: 0xd8ebff,
+    keyIntensity: 2.15,
+    keyPos: [-16, 24, 18],
     rimHex: 0x7de0ff,
-    rimIntensity: 1.65,
+    rimIntensity: 1.75,
     rimPos: [16, 12, -26],
     groundTintHex: 0x455870,
-    exposure: 1.14,
+    exposure: 1.12,
   },
 };
 
@@ -212,8 +212,8 @@ export function defaultMoodForTerrain(terrain: RegisteredTerrainId): LightingMoo
 
 export function configureShadowKeyLight(
   key: THREE.DirectionalLight,
-  extent = 28,
-  mapSize = 1024,
+  extent = 32,
+  mapSize = 2048,
 ): void {
   key.castShadow = true;
   key.shadow.mapSize.set(mapSize, mapSize);
@@ -221,10 +221,10 @@ export function configureShadowKeyLight(
   key.shadow.camera.right = extent;
   key.shadow.camera.top = extent;
   key.shadow.camera.bottom = -extent;
-  key.shadow.camera.near = 1;
-  key.shadow.camera.far = 110;
-  key.shadow.bias = -0.0005;
-  key.shadow.normalBias = 0.04;
+  key.shadow.camera.near = 2;
+  key.shadow.camera.far = 180;
+  key.shadow.bias = -0.00035;
+  key.shadow.normalBias = 0.035;
   key.shadow.camera.updateProjectionMatrix();
 }
 

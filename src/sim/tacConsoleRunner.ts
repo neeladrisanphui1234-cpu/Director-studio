@@ -33,16 +33,35 @@ import {
   HERO_GLB_REGISTRY,
   applyCelInkTreatment,
   disposeGlbGroup,
+  finalizeActorScaleAndBounds,
   hideEmbeddedFlashChildren,
   loadHeroGlb,
+  resolveGlbYawOffsetRad,
+  resolveHeroGlbEntry,
+  resolveRealWorldSizeSpec,
 } from './glbHeroLoader';
+import {
+  type ExplodedViewHandle,
+  applyExplodedView,
+  disposeExplodedView,
+  prepareExplodedView,
+} from './explodedView';
+import {
+  type AutoRigMap,
+  bindAutoRig,
+  hasAnyAutoRigParts,
+} from './autoRig';
 import {
   type CompiledTacTimeline,
   type EvaluatedTacFrame,
+  TAC_GLOBAL_WIND_XZ,
   TAC_MUZZLE_FLASH_WINDOW_SEC,
   type TacSpawnDef,
   type TacTeam,
+  computeBlastImpulse,
+  evalAirCrashAtDt,
   evaluateTacAtTime,
+  isAirborneAssetName,
   isPortaPottyAssetName,
   sampleGroundHeight,
 } from './tacDslCompiler';
@@ -76,14 +95,22 @@ interface TacUnitVisual {
   root: THREE.Group;
   fallbackGroup: THREE.Group;
   ring: THREE.Mesh;
+  showRingBase: boolean;
   glbGroup: THREE.Group | null;
   embeddedFlashNodes: THREE.Object3D[];
+  afterburnerNodes: THREE.Object3D[];
+  landingGearNodes: THREE.Object3D[];
   detachableParts: DetachablePartRef[];
+  detachableRodNodes: THREE.Object3D[];
+  explodedHandle: ExplodedViewHandle | null;
   wreckSwaps: WreckMatSwap[];
   wreckClonedMats: THREE.Material[];
   wreckApplied: boolean;
+  xraySwaps: Array<{ mesh: THREE.Mesh; orig: THREE.Material | THREE.Material[] }>;
+  xrayApplied: boolean;
   updateVisual: (t: number) => void;
   setWreckTint: (enabled: boolean) => void;
+  setXrayMode: (enabled: boolean, xrayMat: THREE.Material) => void;
   disposeVisual: () => void;
 }
 
@@ -119,7 +146,20 @@ function resolveCatalogAlias(assetName: string): string | null {
   if (clean.includes('flak') || clean.includes('howitzer') || clean.includes('artillery')) {
     return 'v44:ww2_flak_88_emplacement';
   }
-  if (clean.includes('trooper') || clean.includes('rifleman') || clean.includes('soldier') || clean.includes('infantry')) {
+  if (
+    clean.includes('trooper') ||
+    clean.includes('rifleman') ||
+    clean.includes('soldier') ||
+    clean.includes('infantry') ||
+    clean.includes('terrorist') ||
+    clean.includes('counter_terrorist') ||
+    clean.includes('insurgent') ||
+    clean.includes('opfor') ||
+    clean.includes('swat') ||
+    clean.includes('marine') ||
+    clean.includes('guerilla') ||
+    clean === 'ct'
+  ) {
     return 'inf:rifleman';
   }
   if (clean.includes('pantsir') || clean.includes('ifv') || clean.includes('apc') || clean.includes('halftrack')) {
@@ -160,35 +200,99 @@ function estimateAssetTargetSize(assetName: string): number {
 
 /** Single forward-axis normalizer so every GLB & procedural fallback mesh faces +X local space. */
 export function resolveForwardOffsetRad(assetName: string, isGlb: boolean): number {
-  const clean = assetName.replace(/\.glb$/i, '').trim();
   if (isGlb) {
-    const reg = HERO_GLB_REGISTRY[assetName] ?? HERO_GLB_REGISTRY[clean];
-    if (reg?.yawOffsetRad !== undefined) return reg.yawOffsetRad;
+    const reg = resolveHeroGlbEntry(assetName);
+    if (reg) return resolveGlbYawOffsetRad(reg.url, reg.yawOffsetRad);
+    return resolveGlbYawOffsetRad(assetName);
   }
   return 0;
 }
 
 interface UnifiedUnitModelResolution {
   glbPrimaryUrl: string;
+  glbFallbackUrl: string | null;
   glbDirectUrl: string;
   catalogAliasId: string | null;
   targetSize: number;
   glbForwardOffsetRad: number;
+  glbFallbackOffsetRad: number;
   fallbackForwardOffsetRad: number;
 }
 
-/** Unified asset resolver: try /models/<id>.glb first, fall back seamlessly to dioramaCatalogAll.ts upgraded mesh. */
-function resolveUnitModelAsset(assetName: string): UnifiedUnitModelResolution {
+/**
+ * Unified asset resolver across ALL terrains (ocean, runway_tarmac, desert_dunes,
+ * snow_ridges, muddy_plains, orbital_earth): resolves every public GLB and every
+ * procedural catalog asset through one path with zero terrain blocking.
+ */
+function resolveUnitModelAsset(assetName: string, team?: TacTeam): UnifiedUnitModelResolution {
   const clean = assetName.replace(/\.glb$/i, '').trim();
-  const reg = HERO_GLB_REGISTRY[assetName] ?? HERO_GLB_REGISTRY[clean];
+  const reg = resolveHeroGlbEntry(assetName, team);
+  const glbPrimaryUrl = reg?.url ?? `/models/${clean}.glb`;
+  const glbFallbackUrl = reg?.fallbackUrl ?? null;
+  const targetSize = reg?.targetSize ?? estimateAssetTargetSize(clean);
+
   return {
-    glbPrimaryUrl: reg?.url ?? `/models/${clean}.glb`,
+    glbPrimaryUrl,
+    glbFallbackUrl,
     glbDirectUrl: `/models/${clean}.glb`,
     catalogAliasId: resolveCatalogAlias(assetName),
-    targetSize: reg?.targetSize ?? estimateAssetTargetSize(clean),
-    glbForwardOffsetRad: resolveForwardOffsetRad(assetName, true),
+    targetSize,
+    glbForwardOffsetRad: resolveGlbYawOffsetRad(glbPrimaryUrl, reg?.yawOffsetRad),
+    glbFallbackOffsetRad: glbFallbackUrl ? resolveGlbYawOffsetRad(glbFallbackUrl) : 0,
     fallbackForwardOffsetRad: resolveForwardOffsetRad(assetName, false),
   };
+}
+
+function createScatterPropFallback(asset: string, seedText: string): THREE.Group | null {
+  const a = asset.toLowerCase();
+  const isTree = /(tree|pine|forest|palm|oak|wood|shrub|bush)/.test(a);
+  const isRock = /(rock|boulder|stone|crag)/.test(a);
+  if (!isTree && !isRock) return null;
+
+  let h = 0;
+  for (let i = 0; i < seedText.length; i++) h = (h * 31 + seedText.charCodeAt(i)) | 0;
+  const sc = 0.8 + ((Math.abs(h) % 45) / 100);
+
+  const g = new THREE.Group();
+  g.name = `scatter_${a}`;
+  if (isRock) {
+    const geo = new THREE.DodecahedronGeometry(0.85 * sc, 0);
+    const mat = makeCelToonMaterial(0x7c7062);
+    const m = new THREE.Mesh(geo, mat);
+    m.scale.set(1.2, 0.68, 0.95);
+    m.position.y = 0.34 * sc;
+    m.castShadow = true;
+    m.receiveShadow = true;
+    g.add(m);
+    applyCelInkTreatment(g, 32);
+    return g;
+  }
+
+  // Stylized multi-tier low-poly pine / tree fallback
+  const trunkGeo = new THREE.CylinderGeometry(0.16 * sc, 0.24 * sc, 1.5 * sc, 7);
+  const trunkMat = makeCelToonMaterial(0x5c4028);
+  const trunk = new THREE.Mesh(trunkGeo, trunkMat);
+  trunk.position.y = 0.75 * sc;
+  trunk.castShadow = true;
+  trunk.receiveShadow = true;
+  g.add(trunk);
+
+  const foliageMat = makeCelToonMaterial(/palm/.test(a) ? 0x4d7c3f : 0x3b6240);
+  const tier1 = new THREE.Mesh(new THREE.ConeGeometry(1.18 * sc, 2.1 * sc, 7), foliageMat);
+  tier1.position.y = 2.05 * sc;
+  tier1.castShadow = true;
+  tier1.receiveShadow = true;
+  g.add(tier1);
+
+  const tier2 = new THREE.Mesh(new THREE.ConeGeometry(0.88 * sc, 1.7 * sc, 7), foliageMat);
+  tier2.position.y = 3.15 * sc;
+  tier2.castShadow = true;
+  tier2.receiveShadow = true;
+  g.add(tier2);
+
+  applyCelInkTreatment(g, 32);
+  normalizeGroundAndEdges(g, false);
+  return g;
 }
 
 function collectDetachableParts(root: THREE.Object3D): DetachablePartRef[] {
@@ -206,6 +310,147 @@ function collectDetachableParts(root: THREE.Object3D): DetachablePartRef[] {
     }
   });
   return out;
+}
+
+function collectDetachableRodNodes(root: THREE.Object3D): THREE.Object3D[] {
+  const out: THREE.Object3D[] = [];
+  root.traverse((node) => {
+    if (node === root || node.userData?.excludeFromBounds || node.userData?.isCelInkEdge) return;
+    if (node.userData?.isDetachableRod === true || /kinetic_rod_payload/i.test(node.name || '')) {
+      out.push(node);
+    }
+  });
+  return out;
+}
+
+const AFTERBURNER_NODE_RE = /(afterburner|exhaust_?plume|burner_?cone)/i;
+const F16_WHEEL_NODE_RE = /^Wheel[012](_|$)/i;
+const BRIGHT_MAT_ASSET_RE =
+  /(hardened_aircraft_shelter|concrete_t_wall|watchtower_steel|satcom_radome_cluster|ww1_biplane_sopwith)/i;
+
+function collectAfterburnerNodes(
+  root: THREE.Object3D,
+  extra?: THREE.Object3D[],
+): THREE.Object3D[] {
+  const seen = new Set<THREE.Object3D>();
+  const out: THREE.Object3D[] = [];
+  if (extra) {
+    for (const node of extra) {
+      if (!seen.has(node)) {
+        seen.add(node);
+        out.push(node);
+      }
+    }
+  }
+  root.traverse((node) => {
+    if (node === root || node.userData?.isCelInkEdge) return;
+    if (AFTERBURNER_NODE_RE.test(node.name || '') && !seen.has(node)) {
+      seen.add(node);
+      out.push(node);
+    }
+  });
+  return out;
+}
+
+function collectLandingGearNodes(root: THREE.Object3D): THREE.Object3D[] {
+  const out: THREE.Object3D[] = [];
+  root.traverse((node) => {
+    if (node === root || node.userData?.isCelInkEdge) return;
+    if (F16_WHEEL_NODE_RE.test((node.name || '').trim())) {
+      out.push(node);
+    }
+  });
+  return out;
+}
+
+function brightenFlatAssetMaterials(
+  root: THREE.Object3D,
+  assetKey: string,
+  ownedMats: THREE.Material[],
+): void {
+  if (!BRIGHT_MAT_ASSET_RE.test(assetKey)) return;
+  const isSteelAsset = /watchtower_steel/i.test(assetKey);
+  const upgraded = new Map<THREE.Material, THREE.Material>();
+
+  const liftColor = (c: THREE.Color) => {
+    const lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    if (lum < 0.28) {
+      const targetLum = 0.34;
+      const boost = lum < 0.04 ? 0 : Math.min(2.6, targetLum / lum);
+      if (boost > 1) {
+        c.multiplyScalar(boost);
+      } else {
+        c.setRGB(0.32, 0.36, 0.41);
+      }
+      c.r = Math.min(1, c.r);
+      c.g = Math.min(1, c.g);
+      c.b = Math.min(1, c.b);
+    }
+  };
+
+  const convertMat = (src: THREE.Material): THREE.Material => {
+    const cached = upgraded.get(src);
+    if (cached) return cached;
+
+    if (src instanceof THREE.MeshToonMaterial) {
+      const stdColor = src.color.clone();
+      liftColor(stdColor);
+      // Avoid double-darkening when camo/concrete texture multiplies base color
+      if (src.map) {
+        stdColor.r = Math.max(stdColor.r, 0.85);
+        stdColor.g = Math.max(stdColor.g, 0.85);
+        stdColor.b = Math.max(stdColor.b, 0.88);
+      }
+      const std = new THREE.MeshStandardMaterial({
+        color: stdColor,
+        map: src.map,
+        transparent: src.transparent,
+        opacity: src.opacity,
+        side: src.side,
+        polygonOffset: src.polygonOffset,
+        polygonOffsetFactor: src.polygonOffsetFactor,
+        polygonOffsetUnits: src.polygonOffsetUnits,
+        roughness: isSteelAsset ? 0.58 : 0.72,
+        metalness: isSteelAsset ? 0.24 : 0.08,
+      });
+      if (src.emissive && src.emissiveIntensity > 0) {
+        std.emissive.copy(src.emissive);
+        std.emissiveIntensity = src.emissiveIntensity;
+      }
+      upgraded.set(src, std);
+      ownedMats.push(std);
+      return std;
+    }
+
+    if (src instanceof THREE.MeshStandardMaterial || src instanceof THREE.MeshLambertMaterial) {
+      const clone = src.clone();
+      liftColor(clone.color);
+      if (clone.map) {
+        clone.color.r = Math.max(clone.color.r, 0.82);
+        clone.color.g = Math.max(clone.color.g, 0.82);
+        clone.color.b = Math.max(clone.color.b, 0.85);
+      }
+      if (clone instanceof THREE.MeshStandardMaterial) {
+        clone.roughness = isSteelAsset ? Math.min(clone.roughness, 0.62) : Math.min(clone.roughness, 0.78);
+        clone.metalness = isSteelAsset ? Math.max(clone.metalness, 0.22) : Math.min(clone.metalness, 0.14);
+      }
+      upgraded.set(src, clone);
+      ownedMats.push(clone);
+      return clone;
+    }
+
+    return src;
+  };
+
+  root.traverse((node) => {
+    const m = node as THREE.Mesh;
+    if (!m.isMesh || !m.material || m.userData?.isCelInkEdge || m.userData?.excludeFromBounds) {
+      return;
+    }
+    m.material = Array.isArray(m.material)
+      ? m.material.map(convertMat)
+      : convertMat(m.material);
+  });
 }
 
 /** Normalize fallback meshes so X/Z are centered and bottom sits flush at y = 0 (unless airborne). */
@@ -390,6 +635,7 @@ function createTacUnitVisual(
     clean.includes('su27') ||
     clean.includes('mig') ||
     clean.includes('fighter_jet') ||
+    clean.includes('parked_jet') ||
     clean === 'jet';
   const isCargo = clean.includes('ac130') || clean.includes('c130') || clean.includes('cargo_plane');
   const isHeli = clean.includes('heli') || clean.includes('chopper') || clean.includes('apache');
@@ -399,11 +645,12 @@ function createTacUnitVisual(
   let disposeFallback: () => void = () => {};
   let catalogHandle: CatalogAssetHandle | null = null;
   let airResult: AirAssetResult | null = null;
+  const upgradedMats: THREE.Material[] = [];
 
   const teamFlagColor = spawn.team === 'red' ? '#ef4444' : '#38bdf8';
   const teamCamo = spawn.team === 'red' ? 'desert_tan' : 'naval_slate';
 
-  const resolvedModel = resolveUnitModelAsset(spawn.asset);
+  const resolvedModel = resolveUnitModelAsset(spawn.asset, spawn.team);
 
   const isPortaPotty = isPortaPottyAssetName(spawn.asset);
 
@@ -414,7 +661,6 @@ function createTacUnitVisual(
     };
   } else if (isJet) {
     airResult = createFighterJet(teamCamo, teamFlagColor);
-    airResult.group.scale.setScalar(0.72);
     fallbackGroup = airResult.group;
     normalizeGroundAndEdges(fallbackGroup, true);
     ensureMuzzleAnchor(fallbackGroup, spawn.asset);
@@ -426,7 +672,6 @@ function createTacUnitVisual(
     };
   } else if (isCargo) {
     airResult = createCargoPlane(teamCamo, teamFlagColor);
-    airResult.group.scale.setScalar(0.78);
     fallbackGroup = airResult.group;
     normalizeGroundAndEdges(fallbackGroup, true);
     ensureMuzzleAnchor(fallbackGroup, spawn.asset);
@@ -438,7 +683,6 @@ function createTacUnitVisual(
     };
   } else if (isHeli) {
     airResult = createHelicopter(teamCamo, teamFlagColor);
-    airResult.group.scale.setScalar(0.82);
     fallbackGroup = airResult.group;
     normalizeGroundAndEdges(fallbackGroup, spawn.pos.y > 0.25);
     ensureMuzzleAnchor(fallbackGroup, spawn.asset);
@@ -460,6 +704,7 @@ function createTacUnitVisual(
         catalogId: catalogHandle.id,
         category: catalogHandle.category,
       });
+      brightenFlatAssetMaterials(fallbackGroup, `${catalogHandle.id} ${spawn.asset}`, upgradedMats);
       if (spawn.team !== 'prop') {
         applyUniversalFlagDecals({
           group: fallbackGroup,
@@ -479,7 +724,8 @@ function createTacUnitVisual(
         catalogHandle?.dispose();
       };
     } else {
-      fallbackGroup = createStyledBoxFallback(spawn.asset, spawn.team);
+      const propFallback = createScatterPropFallback(spawn.asset, spawn.id);
+      fallbackGroup = propFallback ?? createStyledBoxFallback(spawn.asset, spawn.team);
       disposeFallback = () => {
         disposeGlbGroup(fallbackGroup);
       };
@@ -489,6 +735,14 @@ function createTacUnitVisual(
   if (resolvedModel.fallbackForwardOffsetRad !== 0) {
     fallbackGroup.rotation.y += resolvedModel.fallbackForwardOffsetRad;
   }
+  // Universal post-spawn scale lock gate (1 Three.js unit = 1 real meter)
+  const procFin = finalizeActorScaleAndBounds(fallbackGroup, spawn.asset, undefined, {
+    alignMinYToZero: true,
+    centerXZ: true,
+  });
+  console.log(
+    `[FINAL_SCALE] ${spawn.id} (procedural) -> W:${procFin.widthM.toFixed(2)}m H:${procFin.heightM.toFixed(2)}m L:${procFin.lengthM.toFixed(2)}m`,
+  );
   root.add(fallbackGroup);
 
   const ringColor =
@@ -504,8 +758,9 @@ function createTacUnitVisual(
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -2,
   });
+  const showRingBase = spawn.team !== 'prop' && !isJet && !isCargo;
   const ring = new THREE.Mesh(ringGeo, ringMat);
-  ring.visible = spawn.team !== 'prop' && !isJet && !isCargo;
+  ring.visible = showRingBase;
   ring.userData.excludeFromBounds = true;
 
   const buildWreckMatClone = (
@@ -560,19 +815,30 @@ function createTacUnitVisual(
   };
 
   const embeddedFlashNodes = hideEmbeddedFlashChildren(fallbackGroup);
+  const afterburnerNodes = collectAfterburnerNodes(fallbackGroup, airResult?.exhaustNodes);
+  const landingGearNodes = collectLandingGearNodes(fallbackGroup);
   const detachableParts = collectDetachableParts(fallbackGroup);
+  const detachableRodNodes = collectDetachableRodNodes(fallbackGroup);
+  bindAutoRig(fallbackGroup);
 
   const visual: TacUnitVisual = {
     spawn,
     root,
     fallbackGroup,
     ring,
+    showRingBase,
     glbGroup: null,
     embeddedFlashNodes,
+    afterburnerNodes,
+    landingGearNodes,
     detachableParts,
+    detachableRodNodes,
+    explodedHandle: null,
     wreckSwaps: [],
     wreckClonedMats: [],
     wreckApplied: false,
+    xraySwaps: [],
+    xrayApplied: false,
     updateVisual,
     setWreckTint: (enabled: boolean) => {
       if (enabled && visual.wreckSwaps.length === 0) {
@@ -583,12 +849,50 @@ function createTacUnitVisual(
       }
       if (visual.wreckApplied === enabled) return;
       visual.wreckApplied = enabled;
+      if (visual.xrayApplied) return;
       for (let i = 0; i < visual.wreckSwaps.length; i++) {
         const sw = visual.wreckSwaps[i];
         sw.mesh.material = enabled ? sw.wreck : sw.orig;
       }
     },
+    setXrayMode: (enabled: boolean, xrayMat: THREE.Material) => {
+      if (visual.xrayApplied === enabled) return;
+      if (enabled) {
+        visual.xraySwaps = [];
+        const collect = (obj: THREE.Object3D) => {
+          obj.traverse((node) => {
+            const m = node as THREE.Mesh;
+            if (!m.isMesh || !m.material || m.userData?.excludeFromBounds || m.userData?.isCelInkEdge) return;
+            visual.xraySwaps.push({ mesh: m, orig: m.material });
+            m.material = xrayMat;
+          });
+        };
+        collect(visual.fallbackGroup);
+        if (visual.glbGroup) collect(visual.glbGroup);
+        visual.xrayApplied = true;
+      } else {
+        for (let i = 0; i < visual.xraySwaps.length; i++) {
+          const sw = visual.xraySwaps[i];
+          sw.mesh.material = sw.orig;
+        }
+        visual.xraySwaps = [];
+        visual.xrayApplied = false;
+        if (visual.wreckApplied) {
+          for (let i = 0; i < visual.wreckSwaps.length; i++) {
+            const sw = visual.wreckSwaps[i];
+            sw.mesh.material = sw.wreck;
+          }
+        }
+      }
+    },
     disposeVisual: () => {
+      if (visual.xrayApplied) {
+        for (let i = 0; i < visual.xraySwaps.length; i++) {
+          visual.xraySwaps[i].mesh.material = visual.xraySwaps[i].orig;
+        }
+        visual.xraySwaps = [];
+        visual.xrayApplied = false;
+      }
       for (let i = 0; i < visual.wreckSwaps.length; i++) {
         visual.wreckSwaps[i].mesh.material = visual.wreckSwaps[i].orig;
       }
@@ -597,6 +901,14 @@ function createTacUnitVisual(
       }
       visual.wreckSwaps = [];
       visual.wreckClonedMats = [];
+      for (let i = 0; i < upgradedMats.length; i++) {
+        upgradedMats[i].dispose();
+      }
+      upgradedMats.length = 0;
+      if (visual.explodedHandle) {
+        disposeExplodedView(visual.explodedHandle);
+        visual.explodedHandle = null;
+      }
       disposeFallback();
       if (visual.glbGroup) {
         disposeGlbGroup(visual.glbGroup);
@@ -607,35 +919,80 @@ function createTacUnitVisual(
     },
   };
 
-  // Unified GLB-first load: silently retains upgraded dioramaCatalogAll.ts fallback if 404/HTML
+  // Unified GLB-first load across every terrain: falls back cleanly with debug log on 404/HTML
   const tryLoad = async () => {
     let glbGroup = await loadHeroGlb(
       resolvedModel.glbPrimaryUrl,
       resolvedModel.targetSize,
       resolvedModel.glbForwardOffsetRad,
+      spawn.asset,
     );
-    if (!glbGroup && resolvedModel.glbDirectUrl !== resolvedModel.glbPrimaryUrl) {
+    if (
+      !glbGroup &&
+      resolvedModel.glbFallbackUrl &&
+      resolvedModel.glbFallbackUrl !== resolvedModel.glbPrimaryUrl
+    ) {
+      glbGroup = await loadHeroGlb(
+        resolvedModel.glbFallbackUrl,
+        resolvedModel.targetSize,
+        resolvedModel.glbFallbackOffsetRad,
+        spawn.asset,
+      );
+    }
+    if (
+      !glbGroup &&
+      resolvedModel.glbDirectUrl !== resolvedModel.glbPrimaryUrl &&
+      resolvedModel.glbDirectUrl !== resolvedModel.glbFallbackUrl
+    ) {
       glbGroup = await loadHeroGlb(
         resolvedModel.glbDirectUrl,
         resolvedModel.targetSize,
-        resolvedModel.glbForwardOffsetRad,
+        resolveGlbYawOffsetRad(resolvedModel.glbDirectUrl),
+        spawn.asset,
       );
     }
     if (!glbGroup || isDisposed()) {
       if (glbGroup) disposeGlbGroup(glbGroup);
       return;
     }
+    if (visual.explodedHandle) {
+      disposeExplodedView(visual.explodedHandle);
+      visual.explodedHandle = null;
+    }
     fallbackGroup.visible = false;
     glbGroup.userData.isHeroGlb = true;
+    brightenFlatAssetMaterials(glbGroup, spawn.asset, upgradedMats);
     const glbFlashes = hideEmbeddedFlashChildren(glbGroup);
     if (glbFlashes.length > 0) {
       visual.embeddedFlashNodes.push(...glbFlashes);
+    }
+    const glbBurners = collectAfterburnerNodes(glbGroup);
+    if (glbBurners.length > 0) {
+      visual.afterburnerNodes.push(...glbBurners);
+    }
+    const glbGear = collectLandingGearNodes(glbGroup);
+    if (glbGear.length > 0) {
+      visual.landingGearNodes.push(...glbGear);
     }
     const glbParts = collectDetachableParts(glbGroup);
     if (glbParts.length > 0) {
       visual.detachableParts.push(...glbParts);
     }
+    const glbRods = collectDetachableRodNodes(glbGroup);
+    if (glbRods.length > 0) {
+      visual.detachableRodNodes.push(...glbRods);
+    }
     ensureMuzzleAnchor(glbGroup, spawn.asset);
+    if (!glbGroup.userData.autoRig) {
+      bindAutoRig(glbGroup);
+    }
+    const glbFin = finalizeActorScaleAndBounds(glbGroup, spawn.asset, undefined, {
+      alignMinYToZero: true,
+      centerXZ: true,
+    });
+    console.log(
+      `[FINAL_SCALE] ${spawn.id} (glb) -> W:${glbFin.widthM.toFixed(2)}m H:${glbFin.heightM.toFixed(2)}m L:${glbFin.lengthM.toFixed(2)}m`,
+    );
     root.add(glbGroup);
     visual.glbGroup = glbGroup;
     if (visual.wreckSwaps.length > 0 || visual.wreckApplied) {
@@ -697,6 +1054,18 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
   const samFlameGeo = new THREE.ConeGeometry(0.22, 1.65, 8);
   samFlameGeo.rotateZ(Math.PI / 2);
 
+  // Orbital tungsten kinetic rod oriented along +X nose forward
+  // Crisp tapered tungsten shaft + needle nose + plasma reentry plume + supersonic vapor cone
+  const rodBodyGeo = new THREE.CylinderGeometry(0.11, 0.24, 4.6, 12);
+  rodBodyGeo.rotateZ(-Math.PI / 2);
+  const rodNoseGeo = new THREE.ConeGeometry(0.13, 0.95, 12);
+  rodNoseGeo.rotateZ(-Math.PI / 2);
+  const rodFinGeo = new THREE.BoxGeometry(0.75, 0.85, 0.055);
+  const rodPlasmaGeo = new THREE.ConeGeometry(0.55, 5.2, 14, 1, true);
+  rodPlasmaGeo.rotateZ(Math.PI / 2);
+  const rodVaporConeGeo = new THREE.ConeGeometry(1.18, 2.6, 20, 1, true);
+  rodVaporConeGeo.rotateZ(Math.PI / 2);
+
   disposables.push(
     apfsdsBodyGeo,
     apfsdsTipGeo,
@@ -709,6 +1078,11 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     samNoseGeo,
     samFinGeo,
     samFlameGeo,
+    rodBodyGeo,
+    rodNoseGeo,
+    rodFinGeo,
+    rodPlasmaGeo,
+    rodVaporConeGeo,
   );
 
   const steelMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.85, roughness: 0.25 });
@@ -716,17 +1090,47 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
   const rocketOliveMat = new THREE.MeshStandardMaterial({ color: 0x4b5563, metalness: 0.5, roughness: 0.42 });
   const samWhiteMat = new THREE.MeshStandardMaterial({ color: 0xe5e7eb, metalness: 0.28, roughness: 0.35 });
   const samBandMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.4, roughness: 0.4 });
-  disposables.push(steelMat, brassMat, rocketOliveMat, samWhiteMat, samBandMat);
+  const tungstenMat = new THREE.MeshStandardMaterial({
+    color: 0x334155,
+    metalness: 0.9,
+    roughness: 0.22,
+    emissive: 0xff9a2e,
+    emissiveIntensity: 0.65,
+  });
+  const xrayWireMat = new THREE.MeshBasicMaterial({
+    color: 0x0e7490,
+    wireframe: true,
+    transparent: true,
+    opacity: 0.22,
+    depthWrite: false,
+  });
+  disposables.push(
+    steelMat,
+    brassMat,
+    rocketOliveMat,
+    samWhiteMat,
+    samBandMat,
+    tungstenMat,
+    xrayWireMat,
+  );
 
   interface ProjVisualSlot {
     root: THREE.Group;
     shellGroup: THREE.Group;
     rocketGroup: THREE.Group;
     samGroup: THREE.Group;
+    rodGroup: THREE.Group;
+    rodPlasma: THREE.Mesh;
+    rodVaporCone: THREE.Mesh;
     samFlame: THREE.Mesh;
     rocketFlame: THREE.Mesh;
     tracer: THREE.Mesh;
+    tracerGlow: THREE.Mesh;
   }
+
+  const tracerHaloGeo = new THREE.CylinderGeometry(0.11, 0.22, 2.4, 8);
+  tracerHaloGeo.rotateZ(Math.PI / 2);
+  disposables.push(tracerHaloGeo);
 
   const projPool: ProjVisualSlot[] = [];
   const TRAIL_SAMPLES_PER_PROJ = 6;
@@ -737,22 +1141,31 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     root.visible = false;
     root.userData.excludeFromBounds = true;
 
-    // 1) APFSDS / Tank shell assembly
+    // 1) APFSDS / Tank shell / CIWS & rifle tracer assembly
     const shellGroup = new THREE.Group();
     const sBody = new THREE.Mesh(apfsdsBodyGeo, steelMat);
     const sTip = new THREE.Mesh(apfsdsTipGeo, brassMat);
     sTip.position.x = 0.66;
     const tracerMat = new THREE.MeshBasicMaterial({
-      color: 0xffd27d,
+      color: 0xffe49e,
       transparent: true,
-      opacity: 0.86,
+      opacity: 0.94,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
-    disposables.push(tracerMat);
+    const tracerGlowMat = new THREE.MeshBasicMaterial({
+      color: 0xff8c2a,
+      transparent: true,
+      opacity: 0.42,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    disposables.push(tracerMat, tracerGlowMat);
     const tracer = new THREE.Mesh(apfsdsTracerGeo, tracerMat);
     tracer.position.x = -1.1;
-    shellGroup.add(sBody, sTip, tracer);
+    const tracerGlow = new THREE.Mesh(tracerHaloGeo, tracerGlowMat);
+    tracerGlow.position.x = -1.25;
+    shellGroup.add(sBody, sTip, tracer, tracerGlow);
 
     // 2) S-24 finned cylindrical rocket + orange exhaust cone
     const rocketGroup = new THREE.Group();
@@ -799,9 +1212,65 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     samFlame.visible = false;
     samGroup.add(mBody, mNose, mFinV, mFinH, samFlame);
 
-    root.add(shellGroup, rocketGroup, samGroup);
+    // 4) Detachable orbital tungsten kinetic rod + orange-white plasma reentry trail + vapor cone
+    const rodGroup = new THREE.Group();
+    const rdBody = new THREE.Mesh(rodBodyGeo, tungstenMat);
+    const rdNose = new THREE.Mesh(rodNoseGeo, tungstenMat);
+    rdNose.position.x = 2.75;
+    const rdFinV = new THREE.Mesh(rodFinGeo, steelMat);
+    rdFinV.position.x = -1.78;
+    const rdFinH = new THREE.Mesh(rodFinGeo, steelMat);
+    rdFinH.position.x = -1.78;
+    rdFinH.rotation.x = Math.PI / 2;
+    const rdPlasmaMat = new THREE.MeshBasicMaterial({
+      color: 0xffa838,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const rdCoreMat = new THREE.MeshBasicMaterial({
+      color: 0xfff7dc,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const rdVaporMat = new THREE.MeshBasicMaterial({
+      color: 0xf1f5f9,
+      transparent: true,
+      opacity: 0.42,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    disposables.push(rdPlasmaMat, rdCoreMat, rdVaporMat);
+    const rodPlasma = new THREE.Mesh(rodPlasmaGeo, rdPlasmaMat);
+    rodPlasma.position.x = -1.35;
+    const rodCore = new THREE.Mesh(rodPlasmaGeo, rdCoreMat);
+    rodCore.scale.set(0.72, 0.56, 0.56);
+    rodCore.position.x = -0.7;
+    const rodVaporCone = new THREE.Mesh(rodVaporConeGeo, rdVaporMat);
+    rodVaporCone.position.x = 0.55;
+    rodGroup.add(rdBody, rdNose, rdFinV, rdFinH, rodPlasma, rodCore, rodVaporCone);
+
+    root.add(shellGroup, rocketGroup, samGroup, rodGroup);
     group.add(root);
-    projPool.push({ root, shellGroup, rocketGroup, samGroup, samFlame, rocketFlame, tracer });
+    projPool.push({
+      root,
+      shellGroup,
+      rocketGroup,
+      samGroup,
+      rodGroup,
+      rodPlasma,
+      rodVaporCone,
+      samFlame,
+      rocketFlame,
+      tracer,
+      tracerGlow,
+    });
 
     for (let j = 0; j < TRAIL_SAMPLES_PER_PROJ; j++) {
       const sMat = new THREE.SpriteMaterial({
@@ -858,6 +1327,27 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     tail.userData.excludeFromBounds = true;
     group.add(wing, tail);
     wingDebrisPool.push({ wing, tail });
+  }
+
+  // Tumbling detached armor/metal debris chunks ejected on EXPLODE / CRASH_IMPACT
+  const debrisChunkGeo = new THREE.DodecahedronGeometry(0.32, 0);
+  const debrisChunkMat = new THREE.MeshStandardMaterial({
+    color: 0x3b4048,
+    emissive: 0xff6b1a,
+    emissiveIntensity: 0.48,
+    roughness: 0.65,
+    metalness: 0.52,
+  });
+  disposables.push(debrisChunkGeo, debrisChunkMat);
+  const debrisChunkPool: THREE.Mesh[] = [];
+  for (let i = 0; i < 48; i++) {
+    const chunk = new THREE.Mesh(debrisChunkGeo, debrisChunkMat);
+    chunk.visible = false;
+    chunk.castShadow = true;
+    chunk.receiveShadow = true;
+    chunk.userData.excludeFromBounds = true;
+    group.add(chunk);
+    debrisChunkPool.push(chunk);
   }
 
   // Hull damage smoke + sparks sprite pools (active when hp < 60 or wingBroken)
@@ -947,12 +1437,13 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     flarePool.push(spr);
   }
 
-  // Wreck smoke column pool
+  // Layered volumetric-feeling wreck smoke column pool (dark soot core + lighter outer drift)
   const wreckSmokePool: THREE.Sprite[] = [];
-  for (let i = 0; i < 36; i++) {
+  for (let i = 0; i < 96; i++) {
+    const isOuter = i % 2 === 1;
     const wMat = new THREE.SpriteMaterial({
-      map: darkTex ?? undefined,
-      color: 0x262930,
+      map: isOuter ? (smokeTex ?? darkTex ?? undefined) : (darkTex ?? undefined),
+      color: isOuter ? 0x626a75 : 0x1a1d22,
       transparent: true,
       opacity: 0,
       depthWrite: false,
@@ -997,6 +1488,101 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     crashSmokePool.push(sSpr);
     crashEmberPool.push(eSpr);
   }
+
+  // Reusable secondary solid-collision impact flashes + spark bursts (for crashing aircraft / debris hitting units)
+  const MAX_COLLISION_BURSTS = 6;
+  const SPARKS_PER_COLLISION_BURST = 8;
+  const collisionFlashPool: THREE.Sprite[] = [];
+  const collisionSparkPool: THREE.Sprite[] = [];
+  for (let i = 0; i < MAX_COLLISION_BURSTS; i++) {
+    const fMat = new THREE.SpriteMaterial({
+      map: fireTex ?? undefined,
+      color: i % 2 === 0 ? 0xffedd5 : 0xff7a18,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    disposables.push(fMat);
+    const fSpr = new THREE.Sprite(fMat);
+    fSpr.visible = false;
+    fSpr.userData.excludeFromBounds = true;
+    group.add(fSpr);
+    collisionFlashPool.push(fSpr);
+    for (let s = 0; s < SPARKS_PER_COLLISION_BURST; s++) {
+      const kMat = new THREE.SpriteMaterial({
+        map: fireTex ?? undefined,
+        color: s % 2 === 0 ? 0xfef08a : 0xf97316,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      disposables.push(kMat);
+      const kSpr = new THREE.Sprite(kMat);
+      kSpr.visible = false;
+      kSpr.userData.excludeFromBounds = true;
+      group.add(kSpr);
+      collisionSparkPool.push(kSpr);
+    }
+  }
+  const tmpChildBox = new THREE.Box3();
+  const tmpDebBox = new THREE.Box3();
+  const tmpUnitBoxes = new Map<string, THREE.Box3>();
+  const computeSolidWorldBox = (rootObj: THREE.Object3D, out: THREE.Box3): THREE.Box3 => {
+    out.makeEmpty();
+    rootObj.updateMatrixWorld(true);
+    rootObj.traverse((node) => {
+      const mesh = node as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.geometry) return;
+      if (mesh.userData?.excludeFromBounds || mesh.userData?.isCelInkEdge) return;
+      let cur: THREE.Object3D | null = mesh;
+      while (cur && cur !== rootObj) {
+        if (cur.userData?.excludeFromBounds) return;
+        cur = cur.parent;
+      }
+      mesh.geometry.computeBoundingBox();
+      if (!mesh.geometry.boundingBox) return;
+      tmpChildBox.copy(mesh.geometry.boundingBox).applyMatrix4(mesh.matrixWorld);
+      out.union(tmpChildBox);
+    });
+    return out;
+  };
+
+  // Per-unit 4-corner terrain suspension damped spring state for ground vehicles
+  interface SuspensionSpringState {
+    y: number;
+    vy: number;
+    pitch: number;
+    vp: number;
+    roll: number;
+    vr: number;
+    lastT: number;
+  }
+  const suspensionStates = new Map<string, SuspensionSpringState>();
+  const isGroundVehicleAsset = (asset: string): boolean => {
+    const a = (asset || '').toLowerCase();
+    if (isAirborneAssetName(asset)) return false;
+    return /(tank|t90|t-90|abrams|leopard|sherman|bradley|bmp|ifv|apc|truck|humvee|s400|s-400|patriot|himars|tel|radar|command_van|pantsir|halftrack|car|jeep)/.test(a);
+  };
+
+  // One-shot settled state for crashed aircraft so gravity/FLY_TO/Box3 push-out never jitter
+  interface WreckSettleState {
+    wreckState: 'falling' | 'settled';
+    x: number;
+    y: number;
+    z: number;
+    yawRad: number;
+    pitchRad: number;
+    rollRad: number;
+    velocity: { x: number; y: number; z: number };
+    settledAtT: number;
+    destroyedAt: number;
+    impactBurstX: number;
+    impactBurstY: number;
+    impactBurstZ: number;
+  }
+  const wreckStates = new Map<string, WreckSettleState>();
 
   // Pre-instantiated lingering impact FX rigs mapped 1:1 to non-SPLASH timeline.damageEvents
   const impactRigs = new Map<string, { rig: LingeringImpactFxRig; t: number }>();
@@ -1175,48 +1761,131 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
   group.add(starField);
   disposables.push(starGeo, starMat);
 
-  // Scatter 14 low-poly desert rocks & concrete Jersey barriers for real ground scale and depth
-  const rockGeo = new THREE.DodecahedronGeometry(0.85, 0);
-  const barrierGeo = new THREE.BoxGeometry(2.1, 0.85, 0.55);
-  const rockMat = makeCelToonMaterial(0x7e6d5a);
-  const barrierMat = makeCelToonMaterial(0x8a9199);
-  disposables.push(rockGeo, barrierGeo, rockMat, barrierMat);
-  const propAnchors: ReadonlyArray<readonly [number, number, boolean, number]> = [
-    [-14.5, -9.2, false, 1.25],
-    [13.8, -10.4, false, 1.5],
-    [-16.2, 7.6, true, 1.0],
-    [15.6, 8.8, false, 1.15],
-    [-8.4, -14.8, true, 0.95],
-    [6.2, -16.2, false, 1.7],
-    [-21.5, -2.5, false, 2.0],
-    [22.4, 1.4, false, 1.85],
-    [-4.8, 15.5, false, 1.3],
-    [9.4, 14.2, true, 1.05],
-    [-18.8, -15.5, false, 1.9],
-    [19.2, -14.6, false, 1.65],
-    [-12.6, 17.4, false, 1.45],
-    [2.2, 19.6, false, 1.55],
-  ];
-  for (let i = 0; i < propAnchors.length; i++) {
-    const [px, pz, isBarrier, sc] = propAnchors[i];
-    // Skip any prop accidentally overlapping a spawned unit
-    const tooClose = timeline.spawns.some((sp) => Math.hypot(sp.pos.x - px, sp.pos.z - pz) < 4.0);
-    if (tooClose) continue;
-    const gY = sampleGroundHeight(timeline.terrain, px, pz);
-    const prop = new THREE.Mesh(isBarrier ? barrierGeo : rockGeo, isBarrier ? barrierMat : rockMat);
-    prop.castShadow = true;
-    prop.receiveShadow = true;
-    prop.userData.excludeFromBounds = true;
-    if (isBarrier) {
-      prop.scale.set(sc, sc * 0.95, sc);
-      prop.position.set(px, gY + 0.4 * sc, pz);
-      prop.rotation.y = i * 0.95;
-    } else {
-      prop.scale.set(sc * 1.15, sc * 0.62, sc * 0.95);
-      prop.position.set(px, gY + 0.25 * sc, pz);
-      prop.rotation.set(i * 0.21, i * 1.37, i * 0.14);
+  // Split ocean / beach shoreline mesh for multi-biome `beach_coast` terrain
+  let beachCoastMesh: THREE.Mesh | null = null;
+  if (timeline.terrain === 'beach_coast' && typeof document !== 'undefined') {
+    const bc = document.createElement('canvas');
+    bc.width = 1024;
+    bc.height = 128;
+    const bctx = bc.getContext('2d');
+    if (bctx) {
+      // Plane spans x in [-130, 130]; shoreline sits around x = -2 .. +2
+      const grad = bctx.createLinearGradient(0, 0, bc.width, 0);
+      const uAt = (worldX: number) => Math.max(0, Math.min(1, (worldX + 130) / 260));
+      grad.addColorStop(0.0, '#0f3d56');
+      grad.addColorStop(uAt(-8), '#164e63');
+      grad.addColorStop(uAt(-2.6), '#1d6c7d');
+      grad.addColorStop(uAt(-0.8), '#d9f2f7'); // subtle surf foam band
+      grad.addColorStop(uAt(0.4), '#8f724f'); // wet dark sand
+      grad.addColorStop(uAt(3.2), '#c6a575'); // dry dune sand
+      grad.addColorStop(1.0, '#bfa06e');
+      bctx.fillStyle = grad;
+      bctx.fillRect(0, 0, bc.width, bc.height);
+
+      // Gentle deterministic wave ripple stripes on the ocean side (x < -1)
+      bctx.fillStyle = 'rgba(220, 244, 252, 0.14)';
+      for (let i = 0; i < 28; i++) {
+        const wx = (i / 28) * uAt(-2.2) * bc.width;
+        bctx.fillRect(wx, 0, 2.2, bc.height);
+      }
+      const coastTex = new THREE.CanvasTexture(bc);
+      coastTex.colorSpace = THREE.SRGBColorSpace;
+      coastTex.needsUpdate = true;
+      const coastGeo = new THREE.PlaneGeometry(260, 260);
+      coastGeo.rotateX(-Math.PI / 2);
+      const coastMat = new THREE.MeshStandardMaterial({
+        map: coastTex,
+        roughness: 0.78,
+        metalness: 0.06,
+      });
+      beachCoastMesh = new THREE.Mesh(coastGeo, coastMat);
+      beachCoastMesh.position.y = 0.03;
+      beachCoastMesh.receiveShadow = true;
+      beachCoastMesh.userData.excludeFromBounds = true;
+      group.add(beachCoastMesh);
+      disposables.push(coastTex, coastGeo, coastMat);
     }
-    group.add(prop);
+  }
+
+  // Conditional ground transition disc for `orbital_earth` when camera frames a ground unit
+  let orbitalGroundDisc: THREE.Mesh | null = null;
+  let orbitalGroundMat: THREE.MeshStandardMaterial | null = null;
+  if (timeline.terrain === 'orbital_earth') {
+    const discGeo = new THREE.CircleGeometry(72, 48);
+    discGeo.rotateX(-Math.PI / 2);
+    orbitalGroundMat = new THREE.MeshStandardMaterial({
+      color: 0x3f4756,
+      roughness: 0.92,
+      metalness: 0.05,
+      transparent: true,
+      opacity: 0,
+    });
+    orbitalGroundDisc = new THREE.Mesh(discGeo, orbitalGroundMat);
+    orbitalGroundDisc.position.y = -0.02;
+    orbitalGroundDisc.receiveShadow = true;
+    orbitalGroundDisc.visible = false;
+    orbitalGroundDisc.userData.excludeFromBounds = true;
+    group.add(orbitalGroundDisc);
+    disposables.push(discGeo, orbitalGroundMat);
+  }
+
+  // Scatter rocks & Jersey barriers only on appropriate terrains (skip ocean, runway_tarmac, orbital_earth)
+  const allowRocks =
+    timeline.terrain === 'desert_dunes' ||
+    timeline.terrain === 'muddy_plains' ||
+    timeline.terrain === 'snow_ridges' ||
+    timeline.terrain === 'beach_coast';
+  const allowBarriers =
+    timeline.terrain === 'desert_dunes' || timeline.terrain === 'muddy_plains';
+
+  if (allowRocks || allowBarriers) {
+    const rockGeo = new THREE.DodecahedronGeometry(0.85, 0);
+    const barrierGeo = new THREE.BoxGeometry(2.1, 0.85, 0.55);
+    const rockMat = makeCelToonMaterial(
+      timeline.terrain === 'snow_ridges' ? 0x94a3b8 : 0x7e6d5a,
+    );
+    const barrierMat = makeCelToonMaterial(0x8a9199);
+    disposables.push(rockGeo, barrierGeo, rockMat, barrierMat);
+    const propAnchors: ReadonlyArray<readonly [number, number, boolean, number]> = [
+      [-14.5, -9.2, false, 1.25],
+      [13.8, -10.4, false, 1.5],
+      [-16.2, 7.6, true, 1.0],
+      [15.6, 8.8, false, 1.15],
+      [-8.4, -14.8, true, 0.95],
+      [6.2, -16.2, false, 1.7],
+      [-21.5, -2.5, false, 2.0],
+      [22.4, 1.4, false, 1.85],
+      [-4.8, 15.5, false, 1.3],
+      [9.4, 14.2, true, 1.05],
+      [-18.8, -15.5, false, 1.9],
+      [19.2, -14.6, false, 1.65],
+      [-12.6, 17.4, false, 1.45],
+      [2.2, 19.6, false, 1.55],
+    ];
+    for (let i = 0; i < propAnchors.length; i++) {
+      const [px, pz, isBarrier, sc] = propAnchors[i];
+      if (isBarrier && !allowBarriers) continue;
+      if (!isBarrier && !allowRocks) continue;
+      if (timeline.terrain === 'beach_coast' && px <= 2.5) continue;
+      // Skip any prop accidentally overlapping a spawned unit
+      const tooClose = timeline.spawns.some((sp) => Math.hypot(sp.pos.x - px, sp.pos.z - pz) < 4.0);
+      if (tooClose) continue;
+      const gY = sampleGroundHeight(timeline.terrain, px, pz);
+      const prop = new THREE.Mesh(isBarrier ? barrierGeo : rockGeo, isBarrier ? barrierMat : rockMat);
+      prop.castShadow = true;
+      prop.receiveShadow = true;
+      prop.userData.excludeFromBounds = true;
+      if (isBarrier) {
+        prop.scale.set(sc, sc * 0.95, sc);
+        prop.position.set(px, gY + 0.4 * sc, pz);
+        prop.rotation.y = i * 0.95;
+      } else {
+        prop.scale.set(sc * 1.15, sc * 0.62, sc * 0.95);
+        prop.position.set(px, gY + 0.25 * sc, pz);
+        prop.rotation.set(i * 0.21, i * 1.37, i * 0.14);
+      }
+      group.add(prop);
+    }
   }
 
   // Reusable SPLASH vertical water plumes + expanding surface ring
@@ -1276,24 +1945,26 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     splashPool.push({ core, leftSpray, rightSpray, ring });
   }
 
-  // 1) Thin subtle dust-ring ripple + dark debris/fireball core (NO thick yellow donut)
-  const shockTorusGeo = new THREE.TorusGeometry(1.0, 0.026, 6, 36);
+  // 1) Crisp expanding ground shockwave ring + bright instant flash core
+  const shockTorusGeo = new THREE.TorusGeometry(1.0, 0.042, 8, 48);
   shockTorusGeo.rotateX(Math.PI / 2);
   disposables.push(shockTorusGeo);
   const shockwavePool: THREE.Mesh[] = [];
   const shockCorePool: THREE.Sprite[] = [];
   for (let i = 0; i < 8; i++) {
     const swMat = new THREE.MeshBasicMaterial({
-      color: 0xc2ad91,
+      color: 0xfef3c7,
       transparent: true,
       opacity: 0,
+      blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
     const coreMat = new THREE.SpriteMaterial({
-      map: darkTex ?? undefined,
-      color: 0x26201a,
+      map: fireTex ?? darkTex ?? undefined,
+      color: 0xffffff,
       transparent: true,
       opacity: 0,
+      blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
     disposables.push(swMat, coreMat);
@@ -1326,14 +1997,14 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     dustPool.push(spr);
   }
 
-  // 2b) Faint thin wingtip contrail ribbons behind flying jets (0.9s fade)
-  const contrailGeo = new THREE.CylinderGeometry(0.032, 0.048, 1, 5);
+  // 2b) Crisp high-altitude jet contrail ribbons
+  const contrailGeo = new THREE.CylinderGeometry(0.055, 0.095, 1, 8);
   contrailGeo.rotateX(Math.PI / 2);
   disposables.push(contrailGeo);
   const contrailPool: THREE.Mesh[] = [];
   for (let i = 0; i < 96; i++) {
     const ctMat = new THREE.MeshBasicMaterial({
-      color: 0xeef6ff,
+      color: 0xf4f9ff,
       transparent: true,
       opacity: 0,
       blending: THREE.AdditiveBlending,
@@ -1355,11 +2026,12 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     scorchCanvas.height = 128;
     const sCtx = scorchCanvas.getContext('2d');
     if (sCtx) {
-      const grad = sCtx.createRadialGradient(64, 64, 6, 64, 64, 60);
-      grad.addColorStop(0.0, 'rgba(10, 10, 12, 0.94)');
-      grad.addColorStop(0.32, 'rgba(22, 20, 18, 0.84)');
-      grad.addColorStop(0.62, 'rgba(42, 36, 30, 0.44)');
-      grad.addColorStop(1.0, 'rgba(42, 36, 30, 0.0)');
+      const grad = sCtx.createRadialGradient(64, 64, 4, 64, 64, 62);
+      grad.addColorStop(0.0, 'rgba(8, 6, 5, 0.96)');
+      grad.addColorStop(0.26, 'rgba(18, 15, 13, 0.88)');
+      grad.addColorStop(0.46, 'rgba(68, 56, 44, 0.54)');
+      grad.addColorStop(0.68, 'rgba(34, 29, 24, 0.36)');
+      grad.addColorStop(1.0, 'rgba(34, 29, 24, 0.0)');
       sCtx.fillStyle = grad;
       sCtx.fillRect(0, 0, 128, 128);
       scorchTex = new THREE.CanvasTexture(scorchCanvas);
@@ -1367,16 +2039,16 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       disposables.push(scorchTex);
     }
   }
-  const scorchGeo = new THREE.PlaneGeometry(3.2, 3.2);
+  const scorchGeo = new THREE.PlaneGeometry(4.8, 4.8);
   scorchGeo.rotateX(-Math.PI / 2);
   disposables.push(scorchGeo);
   const scorchPool: THREE.Mesh[] = [];
-  for (let i = 0; i < 24; i++) {
+  for (let i = 0; i < 36; i++) {
     const scMat = new THREE.MeshBasicMaterial({
       map: scorchTex ?? undefined,
       color: scorchTex ? 0xffffff : 0x161412,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.92,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -3,
@@ -1398,6 +2070,17 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
   const tmpC = new THREE.Vector3();
   let lastMood: LightingMoodId | null = null;
   let lastTerrain: string | null = null;
+  let lastFlir: boolean | null = null;
+  let baseHemiIntensity = 1.2;
+  let baseSunIntensity = 2.0;
+  let lastXrayGlow = false;
+
+  const dimHex = (hex: number, factor: number): number => {
+    const r = Math.min(255, Math.round(((hex >> 16) & 255) * factor));
+    const g = Math.min(255, Math.round(((hex >> 8) & 255) * factor));
+    const b = Math.min(255, Math.round((hex & 255) * factor));
+    return (r << 16) | (g << 8) | b;
+  };
 
   const applyAt = (
     t: number,
@@ -1409,14 +2092,35 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
 
     // 1) Mood lighting + seamless horizon fog + sky dome + procedural terrain ground
     const mood = resolveLightingMood(frame.mood);
-    if (lastMood !== frame.mood || lastTerrain !== frame.terrain) {
-      scene.background = new THREE.Color(mood.skyHorizonHex);
-      lighting.skyDome.updateColors(mood.skyTopHex, mood.skyMidHex, mood.skyHorizonHex);
+    const isFlir =
+      frame.camera.preset === 'FLIR' ||
+      frame.activeFilter?.mode === 'FLIR_WHITE' ||
+      frame.activeFilter?.mode === 'FLIR_BLACK';
+    const isDayFlir =
+      isFlir && (frame.mood === 'daylight_desert' || frame.mood === 'golden_dusk');
+    const skyScale = isDayFlir ? (frame.mood === 'daylight_desert' ? 0.56 : 0.64) : 1;
+    const horizonHex = isDayFlir ? dimHex(mood.skyHorizonHex, skyScale) : mood.skyHorizonHex;
+
+    if (lastMood !== frame.mood || lastTerrain !== frame.terrain || lastFlir !== isFlir) {
+      scene.background = new THREE.Color(horizonHex);
+      lighting.skyDome.updateColors(
+        isDayFlir ? dimHex(mood.skyTopHex, skyScale) : mood.skyTopHex,
+        isDayFlir ? dimHex(mood.skyMidHex, skyScale) : mood.skyMidHex,
+        horizonHex,
+      );
       lighting.hemi.color.setHex(mood.hemiSkyHex);
       lighting.hemi.groundColor.setHex(mood.hemiGroundHex);
-      lighting.hemi.intensity = Math.max(1.1, mood.hemiIntensity);
+      baseHemiIntensity = isDayFlir
+        ? frame.mood === 'daylight_desert'
+          ? 0.85
+          : 0.9
+        : Math.max(1.1, mood.hemiIntensity);
       lighting.sun.color.setHex(mood.keyHex);
-      lighting.sun.intensity = mood.keyIntensity;
+      baseSunIntensity = isDayFlir
+        ? frame.mood === 'daylight_desert'
+          ? 1.15
+          : 1.25
+        : mood.keyIntensity;
       lighting.sun.position.set(mood.keyPos[0], mood.keyPos[1], mood.keyPos[2]);
       lighting.rim.color.setHex(mood.rimHex);
       lighting.rim.intensity = Math.max(0.9, mood.rimIntensity);
@@ -1442,22 +2146,94 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
 
       lastMood = frame.mood;
       lastTerrain = frame.terrain;
+      lastFlir = isFlir;
     }
 
-    // Keep linear fog matched strictly to mood.skyHorizonHex so distant ground dissolves invisibly into the sky
+    // Subtle ambient dimming + bright orange-red projectile glow during XRAY
+    const xrayOn = Boolean(frame.activeXray);
+    lighting.hemi.intensity = baseHemiIntensity * (xrayOn ? 0.42 : 1);
+    lighting.sun.intensity = baseSunIntensity * (xrayOn ? 0.55 : 1);
+    if (lastXrayGlow !== xrayOn) {
+      const projMats = [steelMat, brassMat, rocketOliveMat, samWhiteMat, samBandMat];
+      for (const pm of projMats) {
+        pm.emissive.setHex(xrayOn ? 0xff3b10 : 0x000000);
+        pm.emissiveIntensity = xrayOn ? 1.65 : 0;
+      }
+      tungstenMat.emissive.setHex(xrayOn ? 0xff3b10 : 0xff9a2e);
+      tungstenMat.emissiveIntensity = xrayOn ? 2.1 : 0.65;
+      lastXrayGlow = xrayOn;
+    }
+
     const camDistToTarget = Math.hypot(
       frame.camera.pos.x - frame.camera.target.x,
       frame.camera.pos.y - frame.camera.target.y,
       frame.camera.pos.z - frame.camera.target.z,
     );
-    const fogNear = Math.max(46, camDistToTarget * 1.15);
-    const fogFar = Math.max(114, camDistToTarget + 62);
+
+    // Tightly fit 2048x2048 directional shadow frustum around active camera target so units stay grounded
+    if (lighting.sun.castShadow) {
+      const shExtent = Math.max(18, Math.min(72, camDistToTarget * 1.15 + 14));
+      const keyDir = mood.keyPos;
+      lighting.sun.position.set(
+        frame.camera.target.x + keyDir[0] * 1.5,
+        frame.camera.target.y + Math.max(22, keyDir[1] * 1.5),
+        frame.camera.target.z + keyDir[2] * 1.5,
+      );
+      if (lighting.sun.target.parent !== scene) {
+        scene.add(lighting.sun.target);
+      }
+      lighting.sun.target.position.set(
+        frame.camera.target.x,
+        frame.camera.target.y,
+        frame.camera.target.z,
+      );
+      lighting.sun.target.updateMatrixWorld();
+      const sCam = lighting.sun.shadow.camera;
+      sCam.left = -shExtent;
+      sCam.right = shExtent;
+      sCam.top = shExtent;
+      sCam.bottom = -shExtent;
+      sCam.near = 2;
+      sCam.far = 180;
+      sCam.updateProjectionMatrix();
+    }
+
+    // Keep linear fog scaled cleanly across the expanded ±400m arena so jets & SAM duels read clearly
+    const fogNear = Math.max(85, camDistToTarget * 1.45);
+    const fogFar = Math.max(460, camDistToTarget + 320);
     if (scene.fog instanceof THREE.Fog) {
-      scene.fog.color.setHex(mood.skyHorizonHex);
+      scene.fog.color.setHex(horizonHex);
       scene.fog.near = fogNear;
       scene.fog.far = fogFar;
     } else {
-      scene.fog = new THREE.Fog(mood.skyHorizonHex, fogNear, fogFar);
+      scene.fog = new THREE.Fog(horizonHex, fogNear, fogFar);
+    }
+
+    // Keep orbital_earth ground hidden in high orbit, smoothly fading in a local ground disc when framing ground units
+    if (frame.terrain === 'orbital_earth') {
+      const framingGround = frame.camera.target.y <= 1.5 || frame.unitList.some(
+        (u) => u.visible && u.pos.y <= 1.2 && frame.camera.targetLabel.includes(u.id),
+      );
+      lighting.ground.visible = false;
+      if (orbitalGroundDisc && orbitalGroundMat) {
+        const blend = framingGround
+          ? Math.max(0.15, Math.min(1, 1 - Math.max(0, frame.camera.target.y - 0.5) / 4.5))
+          : 0;
+        orbitalGroundDisc.visible = blend > 0.01;
+        orbitalGroundMat.opacity = blend * 0.94;
+        orbitalGroundDisc.position.set(frame.camera.target.x, -0.02, frame.camera.target.z);
+      }
+    } else {
+      lighting.ground.visible = true;
+    }
+
+    // Track orbital satellites whose detachable kinetic rod has already been released at time t
+    const firedKineticRodAttackers = new Set<string>();
+    for (let i = 0; i < timeline.derivedImpacts.length; i++) {
+      const imp = timeline.derivedImpacts[i];
+      if (imp.weaponKind === 'kinetic_rod' && frame.t >= imp.tFire) {
+        firedKineticRodAttackers.add(imp.attackerId);
+      }
     }
 
     // 2) Drive all units strictly from evaluateTacAtTime(timeline, t)
@@ -1473,8 +2249,49 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       const vis = unitVisuals.get(u.id);
       if (!vis) continue;
 
+      vis.root.visible = u.visible;
+      vis.ring.visible = u.visible && vis.showRingBase;
+      if (!u.visible) continue;
+
       if (u.alive) {
         vis.updateVisual(frame.t);
+      }
+
+      // Apply deterministic ASSEMBLE / EXPLODE_VIEW via explodedView.ts helper
+      if (u.explodedAmount > 0.001) {
+        const activeObj = vis.glbGroup ?? vis.fallbackGroup;
+        if (!vis.explodedHandle || vis.explodedHandle.root !== activeObj) {
+          if (vis.explodedHandle) disposeExplodedView(vis.explodedHandle);
+          vis.explodedHandle = prepareExplodedView(activeObj);
+        }
+        applyExplodedView(vis.explodedHandle, u.explodedAmount, { spread: u.explodedSpread });
+      } else if (vis.explodedHandle && vis.explodedHandle.lastAmount > 0.001) {
+        applyExplodedView(vis.explodedHandle, 0, { spread: u.explodedSpread });
+      }
+
+      // Hide afterburner cones/plumes on grounded, stationary, parked, or destroyed aircraft
+      if (vis.afterburnerNodes.length > 0) {
+        const unitGroundY = sampleGroundHeight(frame.terrain, u.pos.x, u.pos.z);
+        const isParked =
+          u.asset.toLowerCase().includes('parked') || u.id.toLowerCase().includes('parked');
+        const showAfterburner =
+          u.alive &&
+          !u.crashGrounded &&
+          u.pos.y > 0.5 &&
+          u.pos.y - unitGroundY > 0.5 &&
+          u.speed > 0.05 &&
+          !isParked;
+        for (let b = 0; b < vis.afterburnerNodes.length; b++) {
+          vis.afterburnerNodes[b].visible = showAfterburner;
+        }
+      }
+
+      // Retract f16_lowpoly.glb landing gear wheels whenever airborne (y > 2)
+      if (vis.landingGearNodes.length > 0) {
+        const showGear = u.pos.y <= 2;
+        for (let g = 0; g < vis.landingGearNodes.length; g++) {
+          vis.landingGearNodes[g].visible = showGear;
+        }
       }
 
       // Unconditionally keep embedded flash/blast/flame child meshes hidden in Command Console
@@ -1496,10 +2313,123 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
         }
       }
 
+      // Hide detachable orbital kinetic rod once fired (fully reversible on scrub-back)
+      if (vis.detachableRodNodes.length > 0) {
+        const showRod = !firedKineticRodAttackers.has(u.id);
+        for (let r = 0; r < vis.detachableRodNodes.length; r++) {
+          vis.detachableRodNodes[r].visible = showRod;
+        }
+      }
+
       // Reversible darkened/charred wreckage tint once crashed or destroyed on ground
       vis.setWreckTint(u.crashGrounded);
 
-      const recoilBack = u.alive ? u.recoilPulse * 0.45 : 0;
+      // Reversible XRAY dark-cyan wireframe shell on the active target actor
+      const isXrayTarget = Boolean(frame.activeXray && frame.activeXray.actorId === u.id);
+      vis.setXrayMode(isXrayTarget, xrayWireMat);
+
+      // Reset scale each frame so squash-and-stretch is 100% reversible when scrubbing
+      vis.root.scale.set(1, 1, 1);
+
+      const activeRig = (vis.glbGroup ?? vis.fallbackGroup).userData.autoRig as
+        | AutoRigMap
+        | undefined;
+      const hasRigParts = hasAnyAutoRigParts(activeRig);
+      const unitGroundYForRig = sampleGroundHeight(frame.terrain, u.pos.x, u.pos.z);
+      const isGroundUnit = !u.isBoat && u.pos.y - unitGroundYForRig <= 0.65 && !u.isAirCrash;
+
+      let leanPitch = 0;
+      let leanRoll = 0;
+      let bobY = 0;
+
+      if (activeRig && hasRigParts) {
+        // Rotors: continuous deterministic spin when active or airborne
+        const rotorActive =
+          u.alive &&
+          !u.crashGrounded &&
+          (u.pos.y - unitGroundYForRig > 0.5 || u.speed > 0.1 || u.isAirCrash);
+        for (let r = 0; r < activeRig.rotors.length; r++) {
+          const ref = activeRig.rotors[r];
+          ref.node.rotation.copy(ref.origRot);
+          if (rotorActive) {
+            const spinRate = ref.axisHint === 'y' ? 18 : 28;
+            ref.node.rotation[ref.axisHint] = ref.origRot[ref.axisHint] + frame.t * spinRate;
+          }
+        }
+
+        // Wheels: spin proportionally to ground velocity
+        const wheelSpinAngle =
+          u.alive && !u.crashGrounded && u.pos.y - unitGroundYForRig <= 0.65 && u.speed > 0.1
+            ? frame.t * u.speed * 1.6
+            : 0;
+        for (let w = 0; w < activeRig.wheels.length; w++) {
+          const ref = activeRig.wheels[w];
+          ref.node.rotation.copy(ref.origRot);
+          if (wheelSpinAngle !== 0) {
+            ref.node.rotation.z = ref.origRot.z - wheelSpinAngle;
+          }
+        }
+
+        // Landing gear: retract/hide whenever airborne (y > 2)
+        const showAutoGear = u.pos.y <= 2;
+        for (let g = 0; g < activeRig.gear.length; g++) {
+          const ref = activeRig.gear[g];
+          ref.node.visible = showAutoGear ? ref.origVisible : false;
+        }
+
+        // Turrets: smoothly yaw toward active AIM / FIRE target
+        for (let tu = 0; tu < activeRig.turrets.length; tu++) {
+          const ref = activeRig.turrets[tu];
+          ref.node.rotation.y = ref.origRot.y + (u.alive ? u.aimYawDeltaRad : 0);
+        }
+
+        // Barrels: crisp backward kick + damped spring return on FIRE
+        if (u.explodedAmount <= 0.001) {
+          const barrelKick = u.alive ? u.recoilPulse * 0.28 : 0;
+          for (let br = 0; br < activeRig.barrels.length; br++) {
+            const ref = activeRig.barrels[br];
+            ref.node.position.x = ref.origPos.x - barrelKick;
+          }
+        }
+      } else {
+        // Whole-body fallback for fused 1-mesh assets (outer scale stays strictly locked at 1,1,1)
+        if (u.alive && !u.crashGrounded && u.speed > 0.1) {
+          leanPitch = u.moveLeanPitch;
+          leanRoll = u.moveLeanRoll;
+          if (isGroundUnit) {
+            bobY = Math.abs(Math.sin(frame.t * 9.5 + i * 0.7)) * 0.04;
+          }
+        }
+      }
+
+      // Deterministic embedded AnimationClip playback or gentle procedural idle life for GLB units
+      if (vis.glbGroup && u.alive && !u.crashGrounded) {
+        const glbUd = vis.glbGroup.userData as {
+          mixer?: THREE.AnimationMixer;
+          activeClipDuration?: number;
+          category?: string;
+          idle?: (t: number, dt?: number, opts?: { skipRotors?: boolean }) => void;
+        };
+        if (glbUd.mixer) {
+          const clipDur = Math.max(0.01, glbUd.activeClipDuration ?? 1);
+          glbUd.mixer.setTime(((frame.t % clipDur) + clipDur) % clipDur);
+        } else if (glbUd.idle) {
+          const isParkedAircraft =
+            glbUd.category === 'aircraft' &&
+            u.pos.y - unitGroundYForRig <= 0.5 &&
+            u.speed <= 0.05;
+          if (!isParkedAircraft) {
+            glbUd.idle(frame.t, undefined, {
+              skipRotors: Boolean(activeRig && activeRig.rotors.length > 0),
+            });
+          }
+        }
+      }
+
+      const recoilBack = u.alive ? u.recoilPulse * 0.65 : 0;
+      const recoilPitchKick = u.alive
+        ? u.recoilPulse * (isGroundUnit ? 0.14 : 0.045)
+        : 0;
       const rx = -Math.cos(u.yawRad) * recoilBack;
       const rz = Math.sin(u.yawRad) * recoilBack;
       const brokenRollTilt =
@@ -1507,20 +2437,87 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
           ? (u.team === 'red' ? 0.24 : -0.24)
           : 0;
 
-      vis.root.position.set(u.pos.x + rx, u.pos.y, u.pos.z + rz);
-      // YZX applies local fuselage roll (X) first, then nose-down pitch (Z), then heading yaw (Y)
-      vis.root.rotation.order = 'YZX';
-      vis.root.rotation.y = u.yawRad;
-      vis.root.rotation.z = u.pitchRad;
-      vis.root.rotation.x = u.rollRad + brokenRollTilt;
+      // 4-corner terrain suspension damped spring for moving ground vehicles (tanks, trucks, IFVs, S-400)
+      let suspY = u.pos.y + bobY;
+      let suspPitch = u.pitchRad + leanPitch + recoilPitchKick;
+      let suspRoll = u.rollRad + brokenRollTilt + leanRoll;
+      if (isGroundUnit && isGroundVehicleAsset(u.asset) && u.alive && !u.isAirCrash) {
+        const wbs = (vis.glbGroup ?? vis.fallbackGroup).userData?.worldBoxSize as
+          | { widthM?: number; lengthM?: number }
+          | undefined;
+        const halfL = Math.max(1.2, (wbs?.lengthM ?? 6.5) * 0.36);
+        const halfW = Math.max(0.85, (wbs?.widthM ?? 3.2) * 0.36);
+        const fwdX = Math.cos(u.yawRad);
+        const fwdZ = -Math.sin(u.yawRad);
+        const rgtX = Math.sin(u.yawRad);
+        const rgtZ = Math.cos(u.yawRad);
+        const hFL = sampleGroundHeight(frame.terrain, u.pos.x + fwdX * halfL - rgtX * halfW, u.pos.z + fwdZ * halfL - rgtZ * halfW);
+        const hFR = sampleGroundHeight(frame.terrain, u.pos.x + fwdX * halfL + rgtX * halfW, u.pos.z + fwdZ * halfL + rgtZ * halfW);
+        const hBL = sampleGroundHeight(frame.terrain, u.pos.x - fwdX * halfL - rgtX * halfW, u.pos.z - fwdZ * halfL - rgtZ * halfW);
+        const hBR = sampleGroundHeight(frame.terrain, u.pos.x - fwdX * halfL + rgtX * halfW, u.pos.z - fwdZ * halfL + rgtZ * halfW);
+        const targetY = (hFL + hFR + hBL + hBR) * 0.25 + bobY;
+        const rawSlopePitch = Math.atan2((hFL + hFR) * 0.5 - (hBL + hBR) * 0.5, halfL * 2);
+        const rawSlopeRoll = Math.atan2((hFL + hBL) * 0.5 - (hFR + hBR) * 0.5, halfW * 2);
+        const targetPitch = Math.max(-0.42, Math.min(0.42, rawSlopePitch)) + leanPitch + recoilPitchKick;
+        const targetRoll = Math.max(-0.42, Math.min(0.42, rawSlopeRoll)) + brokenRollTilt + leanRoll;
 
+        let st = suspensionStates.get(u.id);
+        if (!st || frame.t < st.lastT || frame.t - st.lastT > 0.25) {
+          st = { y: targetY, vy: 0, pitch: targetPitch, vp: 0, roll: targetRoll, vr: 0, lastT: frame.t };
+          suspensionStates.set(u.id, st);
+        } else {
+          const dt = Math.min(0.05, Math.max(0.001, frame.t - st.lastT));
+          const kPos = 72;
+          const cPos = 13.5;
+          const kAng = 64;
+          const cAng = 11.8;
+          st.vy += (kPos * (targetY - st.y) - cPos * st.vy) * dt;
+          st.y += st.vy * dt;
+          st.vp += (kAng * (targetPitch - st.pitch) - cAng * st.vp) * dt;
+          st.pitch += st.vp * dt;
+          st.vr += (kAng * (targetRoll - st.roll) - cAng * st.vr) * dt;
+          st.roll += st.vr * dt;
+          st.lastT = frame.t;
+        }
+        suspY = st.y;
+        suspPitch = st.pitch;
+        suspRoll = st.roll;
+      }
+
+      const existingWreck = wreckStates.get(u.id);
+      if (existingWreck) {
+        if (
+          u.alive ||
+          u.destroyedAt === null ||
+          frame.t < u.destroyedAt ||
+          frame.t < existingWreck.settledAtT - 1e-4
+        ) {
+          wreckStates.delete(u.id);
+        }
+      }
+      const lockedWreck = wreckStates.get(u.id);
+      if (lockedWreck && lockedWreck.wreckState === 'settled') {
+        // Locked permanently at settled resting spot — zero gravity or Box3 push-out jitter
+        vis.root.position.set(lockedWreck.x, lockedWreck.y, lockedWreck.z);
+        vis.root.rotation.order = 'YZX';
+        vis.root.rotation.y = lockedWreck.yawRad;
+        vis.root.rotation.z = lockedWreck.pitchRad;
+        vis.root.rotation.x = lockedWreck.rollRad;
+      } else {
+        vis.root.position.set(u.pos.x + rx, suspY, u.pos.z + rz);
+        // YZX applies local fuselage roll (X) first, then nose-down pitch (Z), then heading yaw (Y)
+        vis.root.rotation.order = 'YZX';
+        vis.root.rotation.y = u.yawRad;
+        vis.root.rotation.z = suspPitch;
+        vis.root.rotation.x = suspRoll;
+      }
       if (u.team !== 'prop' && vis.ring.visible) {
         vis.ring.position.set(u.pos.x, u.pos.y + 0.03, u.pos.z);
         (vis.ring.material as THREE.MeshBasicMaterial).opacity = u.alive ? 0.56 : 0;
       }
 
       // Hull damage smoke + sparks when hp < 60 or wingBroken
-      if (u.damaged && (!u.isAirCrash || !u.crashGrounded)) {
+      if (u.damaged && (!u.isAirCrash || !u.crashGrounded) && !(lockedWreck && lockedWreck.wreckState === 'settled')) {
         const sparkCount = u.wingBroken ? 4 : 2;
         for (let k = 0; k < 4; k++) {
           const sSpr = dmgSmokePool[dmgSmokeIdx++];
@@ -1529,12 +2526,14 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
           const sz = (u.wingBroken ? 0.85 : 0.6) + cyc * 1.85;
           const backX = -Math.cos(u.yawRad);
           const backZ = Math.sin(u.yawRad);
+          const px = u.pos.x + backX * (0.4 + cyc * (u.wingBroken ? 3.2 : 1.1)) + TAC_GLOBAL_WIND_XZ.x * cyc * 0.85;
+          const py = u.pos.y + 0.55 + cyc * 1.9;
+          const pz = u.pos.z + backZ * (0.4 + cyc * (u.wingBroken ? 3.2 : 1.1)) + TAC_GLOBAL_WIND_XZ.z * cyc * 0.85;
+          const blastPush = frame.shockwaves.length > 0
+            ? computeBlastImpulse({ x: px, y: py, z: pz }, frame.t, frame.shockwaves, 28, 6.5)
+            : { x: 0, y: 0, z: 0 };
           sSpr.visible = true;
-          sSpr.position.set(
-            u.pos.x + backX * (0.4 + cyc * (u.wingBroken ? 3.2 : 1.1)),
-            u.pos.y + 0.55 + cyc * 1.9,
-            u.pos.z + backZ * (0.4 + cyc * (u.wingBroken ? 3.2 : 1.1)),
-          );
+          sSpr.position.set(px + blastPush.x * cyc, py + blastPush.y * cyc, pz + blastPush.z * cyc);
           sSpr.scale.set(sz, sz, 1);
           (sSpr.material as THREE.SpriteMaterial).opacity = Math.max(0, (1 - cyc) * 0.62);
         }
@@ -1588,18 +2587,23 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
           for (let k = 0; k < CRASH_TRAIL_SAMPLES; k++) {
             const frac = k / Math.max(1, CRASH_TRAIL_SAMPLES - 1);
             const dtS = Math.max(0, u.crashDt - frac * trailSpan);
-            const sx = u.destroyPos.x + u.crashVx * dtS;
-            const sy = Math.max(0.15, u.destroyPos.y - 0.5 * 9.8 * dtS * dtS);
-            const sz = u.destroyPos.z + u.crashVz * dtS;
+            const trailPt = evalAirCrashAtDt(u.destroyPos, u.crashVx, u.crashVz, dtS);
+            const windAge = frac * trailSpan;
+            const sx = trailPt.x + TAC_GLOBAL_WIND_XZ.x * windAge * 0.8;
+            const sy = Math.max(0.15, trailPt.y);
+            const sz = trailPt.z + TAC_GLOBAL_WIND_XZ.z * windAge * 0.8;
             const driftLift = frac * (0.45 + (u.crashGrounded ? 0.9 : 0.25));
             const wobX = Math.sin(k * 2.3 + frame.t * 2.4 + i) * 0.16 * frac;
             const wobZ = Math.cos(k * 1.9 + frame.t * 2.1 + i) * 0.16 * frac;
+            const cPush = frame.shockwaves.length > 0
+              ? computeBlastImpulse({ x: sx, y: sy + driftLift, z: sz }, frame.t, frame.shockwaves, 32, 7.5)
+              : { x: 0, y: 0, z: 0 };
 
             const sSpr = crashSmokePool[crashSmokeIdx++];
             if (sSpr) {
               const sSize = 0.95 + frac * 2.15;
               sSpr.visible = true;
-              sSpr.position.set(sx + wobX, sy + driftLift, sz + wobZ);
+              sSpr.position.set(sx + wobX + cPush.x * frac, sy + driftLift + cPush.y * frac, sz + wobZ + cPush.z * frac);
               sSpr.scale.set(sSize, sSize, 1);
               (sSpr.material as THREE.SpriteMaterial).opacity =
                 Math.max(0, (1 - frac * 0.72) * 0.72 * groundFade);
@@ -1612,7 +2616,11 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
               if (eAlpha > 0.04) {
                 const eSize = (0.72 - frac * 0.32) * (0.85 + 0.3 * flick);
                 eSpr.visible = true;
-                eSpr.position.set(sx - wobX * 0.5, sy + driftLift * 0.35, sz - wobZ * 0.5);
+                eSpr.position.set(
+                  sx - wobX * 0.5 + cPush.x * frac * 0.85,
+                  sy + driftLift * 0.35 + cPush.y * frac * 0.5,
+                  sz - wobZ * 0.5 + cPush.z * frac * 0.85,
+                );
                 eSpr.scale.set(eSize, eSize, 1);
                 (eSpr.material as THREE.SpriteMaterial).opacity = Math.min(0.95, eAlpha * 0.9);
               } else {
@@ -1623,22 +2631,60 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
         }
       }
 
-      // Lingering dark smoke column rising from destroyed units (grounded wrecks or ground kills)
-      if (!u.alive && u.deadAtSec !== null && (!u.isAirCrash || u.crashGrounded)) {
-        const smokeStart = u.isAirCrash && u.crashGroundAt !== null ? u.crashGroundAt : u.deadAtSec;
+      // Volumetric-feeling layered billowing smoke (dark soot core + larger lighter outer drift)
+      const wsSmoke = wreckStates.get(u.id);
+      const isSettledWreck = Boolean(wsSmoke && wsSmoke.wreckState === 'settled');
+      if (!u.alive && u.deadAtSec !== null && (!u.isAirCrash || u.crashGrounded || isSettledWreck)) {
+        const smokeStart = isSettledWreck && wsSmoke
+          ? wsSmoke.settledAtT
+          : u.isAirCrash && u.crashGroundAt !== null
+            ? u.crashGroundAt
+            : u.deadAtSec;
+        const anchor = isSettledWreck && wsSmoke
+          ? { x: wsSmoke.x, y: wsSmoke.y, z: wsSmoke.z }
+          : u.isAirCrash && u.crashGroundPos !== null
+            ? u.crashGroundPos
+            : u.pos;
         const deadAge = Math.max(0, frame.t - smokeStart);
-        for (let p = 0; p < 4; p++) {
-          const spr = wreckSmokePool[wreckSmokeIdx++];
-          if (!spr) break;
-          const cyc = (deadAge * 0.55 + p * 0.25) % 1;
-          const py = u.pos.y + 0.7 + cyc * 4.8;
-          const px = u.pos.x + Math.sin(cyc * 4.8 + i + p) * (0.2 + cyc * 0.75);
-          const pz = u.pos.z + Math.cos(cyc * 3.9 + p) * (0.2 + cyc * 0.6);
-          const sz = 1.2 + cyc * 3.2;
-          spr.visible = true;
-          spr.position.set(px, py, pz);
-          spr.scale.set(sz, sz, 1);
-          (spr.material as THREE.SpriteMaterial).opacity = Math.max(0, (1 - cyc) * 0.58);
+        for (let p = 0; p < 6; p++) {
+          const coreSpr = wreckSmokePool[wreckSmokeIdx++];
+          const outerSpr = wreckSmokePool[wreckSmokeIdx++];
+          if (!coreSpr || !outerSpr) break;
+          const cyc = (deadAge * 0.48 + p / 6) % 1;
+          const py = anchor.y + 0.5 + cyc * 6.8;
+          const driftX = cyc * TAC_GLOBAL_WIND_XZ.x * 1.65;
+          const driftZ = cyc * TAC_GLOBAL_WIND_XZ.z * 1.65;
+          const swayX = Math.sin(cyc * 5.2 + i * 1.3 + p) * (0.24 + cyc * 0.85);
+          const swayZ = Math.cos(cyc * 4.1 + p * 1.1) * (0.22 + cyc * 0.65);
+          const wPush = frame.shockwaves.length > 0
+            ? computeBlastImpulse({ x: anchor.x + driftX, y: py, z: anchor.z + driftZ }, frame.t, frame.shockwaves, 36, 8.5)
+            : { x: 0, y: 0, z: 0 };
+
+          // Tight dark inner soot core
+          const coreSz = 1.05 + cyc * 2.55;
+          coreSpr.visible = true;
+          coreSpr.position.set(
+            anchor.x + swayX + driftX * 0.55 + wPush.x * cyc * 0.6,
+            py + wPush.y * cyc * 0.4,
+            anchor.z + swayZ + driftZ * 0.55 + wPush.z * cyc * 0.6,
+          );
+          coreSpr.scale.set(coreSz, coreSz, 1);
+          const cMat = coreSpr.material as THREE.SpriteMaterial;
+          cMat.color.setHex(cyc < 0.2 ? 0x2a1f18 : 0x181b20);
+          cMat.opacity = Math.max(0, Math.sin(cyc * Math.PI) * 0.76);
+
+          // Larger lighter billowing outer drift envelope
+          const outerSz = 1.75 + cyc * 4.45;
+          outerSpr.visible = true;
+          outerSpr.position.set(
+            anchor.x + swayX * 1.35 + driftX + wPush.x * cyc,
+            py + 0.45 + cyc * 0.9 + wPush.y * cyc * 0.6,
+            anchor.z + swayZ * 1.2 + driftZ + wPush.z * cyc,
+          );
+          outerSpr.scale.set(outerSz, outerSz, 1);
+          const oMat = outerSpr.material as THREE.SpriteMaterial;
+          oMat.color.setHex(cyc < 0.28 ? 0x706256 : 0x67707c);
+          oMat.opacity = Math.max(0, Math.sin(cyc * Math.PI) * 0.4);
         }
       }
     }
@@ -1649,21 +2695,281 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
     for (let i = dmgSparkIdx; i < dmgSparkPool.length; i++) dmgSparkPool[i].visible = false;
     for (let i = boatSprayIdx; i < boatSprayPool.length; i++) boatSprayPool[i].visible = false;
 
-    // 2b) Tumbling wing/tail debris pieces ejected on heavy aircraft hit/kill
-    for (let i = 0; i < wingDebrisPool.length; i++) {
-      const slot = wingDebrisPool[i];
+    // 2b) Tumbling wing/tail debris + detached explosion/crash debris chunks
+    let wingSlotIdx = 0;
+    let chunkSlotIdx = 0;
+    for (let i = 0; i < frame.debrisPieces.length; i++) {
       const deb = frame.debrisPieces[i];
-      if (!deb) {
-        slot.wing.visible = false;
-        slot.tail.visible = false;
-        continue;
+      if (deb.part === 'chunk') {
+        const chunkMesh = debrisChunkPool[chunkSlotIdx++];
+        if (!chunkMesh) continue;
+        const sc = deb.scale ?? 1;
+        chunkMesh.visible = true;
+        chunkMesh.position.set(deb.pos.x, deb.pos.y, deb.pos.z);
+        chunkMesh.rotation.set(deb.rot.x, deb.rot.y, deb.rot.z);
+        chunkMesh.scale.set(sc * 1.15, sc * 0.72, sc * 0.9);
+      } else {
+        const slot = wingDebrisPool[wingSlotIdx++];
+        if (!slot) continue;
+        const mesh = deb.part === 'wing' ? slot.wing : slot.tail;
+        const other = deb.part === 'wing' ? slot.tail : slot.wing;
+        other.visible = false;
+        mesh.visible = true;
+        mesh.position.set(deb.pos.x, deb.pos.y, deb.pos.z);
+        mesh.rotation.set(deb.rot.x, deb.rot.y, deb.rot.z);
       }
-      const mesh = deb.part === 'wing' ? slot.wing : slot.tail;
-      const other = deb.part === 'wing' ? slot.tail : slot.wing;
-      other.visible = false;
-      mesh.visible = true;
-      mesh.position.set(deb.pos.x, deb.pos.y, deb.pos.z);
-      mesh.rotation.set(deb.rot.x, deb.rot.y, deb.rot.z);
+    }
+    for (let i = wingSlotIdx; i < wingDebrisPool.length; i++) {
+      wingDebrisPool[i].wing.visible = false;
+      wingDebrisPool[i].tail.visible = false;
+    }
+    for (let i = chunkSlotIdx; i < debrisChunkPool.length; i++) {
+      debrisChunkPool[i].visible = false;
+    }
+
+    // 2c) Universal per-frame solid Box3 collision (includes raised S-400 tubes, turrets, masts)
+    const groundedObstacles: Array<{ id: string; box: THREE.Box3 }> = [];
+    for (let i = 0; i < timeline.spawns.length; i++) {
+      const sp = timeline.spawns[i];
+      const u = frame.units[sp.id];
+      const vis = unitVisuals.get(sp.id);
+      if (!u || !vis || !u.visible || !vis.root.visible) continue;
+      let uBox = tmpUnitBoxes.get(sp.id);
+      if (!uBox) {
+        uBox = new THREE.Box3();
+        tmpUnitBoxes.set(sp.id, uBox);
+      }
+      computeSolidWorldBox(vis.glbGroup ?? vis.fallbackGroup, uBox);
+      const uGroundY = sampleGroundHeight(frame.terrain, u.pos.x, u.pos.z);
+      if (!isAirborneAssetName(sp.asset) && !u.isAirCrash && !uBox.isEmpty() && uBox.min.y <= uGroundY + 2.5) {
+        groundedObstacles.push({ id: sp.id, box: uBox });
+      }
+    }
+
+    let colBurstIdx = 0;
+    const emitCollisionBurst = (cx: number, cy: number, cz: number, intensity = 1.0) => {
+      if (colBurstIdx >= MAX_COLLISION_BURSTS) return;
+      const bIdx = colBurstIdx++;
+      const fSpr = collisionFlashPool[bIdx];
+      const pulse = 0.72 + 0.28 * Math.sin(frame.t * 34 + bIdx * 1.7);
+      const fSize = (2.6 + pulse * 1.4) * intensity;
+      fSpr.visible = true;
+      fSpr.position.set(cx, cy, cz);
+      fSpr.scale.set(fSize, fSize, 1);
+      (fSpr.material as THREE.SpriteMaterial).opacity = Math.min(0.95, 0.78 * pulse);
+
+      for (let s = 0; s < SPARKS_PER_COLLISION_BURST; s++) {
+        const kSpr = collisionSparkPool[bIdx * SPARKS_PER_COLLISION_BURST + s];
+        const ang = (s / SPARKS_PER_COLLISION_BURST) * Math.PI * 2 + frame.t * 3.1;
+        const cyc = (frame.t * 2.6 + s * 0.13 + bIdx * 0.2) % 1;
+        const dist = (0.5 + cyc * 2.8) * intensity;
+        const sy = Math.max(0.15, cy + Math.sin(cyc * Math.PI) * 1.6 * intensity);
+        kSpr.visible = true;
+        kSpr.position.set(cx + Math.cos(ang) * dist, sy, cz + Math.sin(ang) * dist);
+        const kSz = (0.68 - cyc * 0.34) * intensity;
+        kSpr.scale.set(kSz, kSz, 1);
+        (kSpr.material as THREE.SpriteMaterial).opacity = Math.max(0, (1 - cyc) * 0.92);
+      }
+    };
+
+    const resolveDeflectXZ = (moverBox: THREE.Box3, obsBox: THREE.Box3, pad: number): { dx: number; dz: number; hitX: number; hitY: number; hitZ: number } => {
+      const mCtrX = (moverBox.min.x + moverBox.max.x) * 0.5;
+      const mCtrZ = (moverBox.min.z + moverBox.max.z) * 0.5;
+      const pushLeft = moverBox.max.x - obsBox.min.x + pad;
+      const pushRight = obsBox.max.x - moverBox.min.x + pad;
+      const pushBack = moverBox.max.z - obsBox.min.z + pad;
+      const pushFront = obsBox.max.z - moverBox.min.z + pad;
+      const minPush = Math.min(pushLeft, pushRight, pushBack, pushFront);
+      let dx = 0;
+      let dz = 0;
+      if (minPush === pushLeft) dx = -pushLeft;
+      else if (minPush === pushRight) dx = pushRight;
+      else if (minPush === pushBack) dz = -pushBack;
+      else dz = pushFront;
+      const hitX = Math.max(obsBox.min.x, Math.min(obsBox.max.x, mCtrX));
+      const hitZ = Math.max(obsBox.min.z, Math.min(obsBox.max.z, mCtrZ));
+      const hitY = Math.max(obsBox.min.y + 0.35, Math.min(obsBox.max.y, (moverBox.min.y + moverBox.max.y) * 0.5));
+      return { dx, dz, hitX, hitY, hitZ };
+    };
+
+    if (timeline.spawns.length > 0) {
+      // Flying or crashing aircraft vs grounded vehicles/structures (including raised S-400 tubes)
+      for (let i = 0; i < timeline.spawns.length; i++) {
+        const sp = timeline.spawns[i];
+        const u = frame.units[sp.id];
+        const vis = unitVisuals.get(sp.id);
+        if (!u || !vis || !u.visible || !vis.root.visible) continue;
+        if (!isAirborneAssetName(sp.asset) && !u.isAirCrash) continue;
+
+        const existingWs = wreckStates.get(sp.id);
+        if (existingWs && existingWs.wreckState === 'settled') {
+          // Already settled once — keep resting spot fixed and only fade brief impact flash
+          vis.root.position.set(existingWs.x, existingWs.y, existingWs.z);
+          const settleAge = frame.t - existingWs.settledAtT;
+          if (settleAge >= 0 && settleAge <= 0.65) {
+            const fade = Math.max(0.15, 1 - settleAge / 0.65);
+            emitCollisionBurst(
+              existingWs.impactBurstX,
+              existingWs.impactBurstY,
+              existingWs.impactBurstZ,
+              0.95 * fade,
+            );
+          }
+          continue;
+        }
+
+        const pBox = tmpUnitBoxes.get(sp.id);
+        if (!pBox || pBox.isEmpty()) continue;
+
+        if (u.alive && !u.isAirCrash) {
+          for (let oi = 0; oi < groundedObstacles.length; oi++) {
+            const obs = groundedObstacles[oi];
+            if (obs.id === sp.id) continue;
+            if (!pBox.intersectsBox(obs.box)) continue;
+            // Alive & flying: push smoothly upward over boxB.max.y + 1.5m so it clears tubes cleanly
+            const safeMinY = obs.box.max.y + 1.5;
+            const lift = Math.max(0, safeMinY - pBox.min.y);
+            if (lift > 0.01) {
+              vis.root.position.y += lift;
+            } else {
+              const def = resolveDeflectXZ(pBox, obs.box, 0.75);
+              vis.root.position.x += def.dx * 0.5;
+              vis.root.position.z += def.dz * 0.5;
+            }
+            computeSolidWorldBox(vis.glbGroup ?? vis.fallbackGroup, pBox);
+          }
+          continue;
+        }
+
+        // Destroyed / crashing aircraft: detect FIRST ground touch (y <= groundY) OR FIRST Box3 impact,
+        // resolve separation ONCE outside every grounded unit (wreckRadius + unitRadius + 1.5m),
+        // snap y to ground (0 on flat terrain), zero velocity, and lock wreckState = 'settled'.
+        const gYNow = sampleGroundHeight(frame.terrain, vis.root.position.x, vis.root.position.z);
+        const hitGroundFirst = u.crashGrounded || vis.root.position.y <= gYNow + 0.05;
+        let firstHitObs: { id: string; box: THREE.Box3 } | null = null;
+        for (let oi = 0; oi < groundedObstacles.length; oi++) {
+          const obs = groundedObstacles[oi];
+          if (obs.id === sp.id) continue;
+          if (pBox.intersectsBox(obs.box)) {
+            firstHitObs = obs;
+            break;
+          }
+        }
+
+        if (hitGroundFirst || firstHitObs) {
+          const wSizeX = pBox.max.x - pBox.min.x;
+          const wSizeZ = pBox.max.z - pBox.min.z;
+          const wreckRadius = Math.max(2.4, Math.hypot(wSizeX, wSizeZ) * 0.45);
+          let rx = vis.root.position.x;
+          let rz = vis.root.position.z;
+          let burstX = rx;
+          let burstY = Math.max(0.4, vis.root.position.y);
+          let burstZ = rz;
+
+          if (firstHitObs) {
+            const def0 = resolveDeflectXZ(pBox, firstHitObs.box, 1.5);
+            burstX = def0.hitX;
+            burstY = def0.hitY;
+            burstZ = def0.hitZ;
+          }
+
+          for (let pass = 0; pass < 6; pass++) {
+            let moved = false;
+            for (let oi = 0; oi < groundedObstacles.length; oi++) {
+              const obs = groundedObstacles[oi];
+              if (obs.id === sp.id) continue;
+              const oCtrX = (obs.box.min.x + obs.box.max.x) * 0.5;
+              const oCtrZ = (obs.box.min.z + obs.box.max.z) * 0.5;
+              const oSizeX = obs.box.max.x - obs.box.min.x;
+              const oSizeZ = obs.box.max.z - obs.box.min.z;
+              const unitRadius = Math.max(1.8, Math.hypot(oSizeX, oSizeZ) * 0.45);
+              const minClear = wreckRadius + unitRadius + 1.5;
+              const dx = rx - oCtrX;
+              const dz = rz - oCtrZ;
+              const dist = Math.hypot(dx, dz);
+              if (dist < minClear) {
+                const nx = dist > 1e-3 ? dx / dist : Math.cos(u.yawRad + Math.PI * 0.5);
+                const nz = dist > 1e-3 ? dz / dist : -Math.sin(u.yawRad + Math.PI * 0.5);
+                const push = minClear - dist + 0.1;
+                rx += nx * push;
+                rz += nz * push;
+                moved = true;
+              }
+            }
+            if (!moved) break;
+          }
+
+          const settledY = sampleGroundHeight(frame.terrain, rx, rz);
+          const settledPitch = -0.22;
+          const settledRoll = sp.team === 'red' ? 0.34 : -0.32;
+          const settledYaw = u.yawRad;
+
+          wreckStates.set(sp.id, {
+            wreckState: 'settled',
+            x: rx,
+            y: settledY,
+            z: rz,
+            yawRad: settledYaw,
+            pitchRad: settledPitch,
+            rollRad: settledRoll,
+            velocity: { x: 0, y: 0, z: 0 },
+            settledAtT: frame.t,
+            destroyedAt: u.destroyedAt ?? frame.t,
+            impactBurstX: burstX,
+            impactBurstY: burstY,
+            impactBurstZ: burstZ,
+          });
+
+          vis.root.position.set(rx, settledY, rz);
+          vis.root.rotation.order = 'YZX';
+          vis.root.rotation.y = settledYaw;
+          vis.root.rotation.z = settledPitch;
+          vis.root.rotation.x = settledRoll;
+          computeSolidWorldBox(vis.glbGroup ?? vis.fallbackGroup, pBox);
+          emitCollisionBurst(burstX, burstY, burstZ, 1.15);
+        }
+      }
+
+      // Detached wing/tail & explosion debris chunks vs grounded vehicles/structures
+      for (let i = 0; i < debrisChunkPool.length; i++) {
+        const mesh = debrisChunkPool[i];
+        if (!mesh.visible) continue;
+        tmpDebBox.setFromObject(mesh);
+        for (let oi = 0; oi < groundedObstacles.length; oi++) {
+          const obs = groundedObstacles[oi];
+          if (!tmpDebBox.intersectsBox(obs.box)) continue;
+          const def = resolveDeflectXZ(tmpDebBox, obs.box, 0.25);
+          mesh.position.x += def.dx;
+          mesh.position.z += def.dz;
+          emitCollisionBurst(def.hitX, def.hitY, def.hitZ, 0.52);
+          break;
+        }
+      }
+      for (let i = 0; i < wingDebrisPool.length; i++) {
+        const slot = wingDebrisPool[i];
+        const parts = [slot.wing, slot.tail];
+        for (let pi = 0; pi < parts.length; pi++) {
+          const mesh = parts[pi];
+          if (!mesh.visible) continue;
+          tmpDebBox.setFromObject(mesh);
+          for (let oi = 0; oi < groundedObstacles.length; oi++) {
+            const obs = groundedObstacles[oi];
+            if (!tmpDebBox.intersectsBox(obs.box)) continue;
+            const def = resolveDeflectXZ(tmpDebBox, obs.box, 0.3);
+            mesh.position.x += def.dx;
+            mesh.position.z += def.dz;
+            emitCollisionBurst(def.hitX, def.hitY, def.hitZ, 0.72);
+            break;
+          }
+        }
+      }
+    }
+
+    for (let i = colBurstIdx; i < MAX_COLLISION_BURSTS; i++) {
+      collisionFlashPool[i].visible = false;
+      for (let s = 0; s < SPARKS_PER_COLLISION_BURST; s++) {
+        collisionSparkPool[i * SPARKS_PER_COLLISION_BURST + s].visible = false;
+      }
     }
 
     // 3) Real 3D munitions (APFSDS/shell, S-24 rocket, cold-launch S-400/SAM missile) + smoke ribbons
@@ -1717,11 +3023,33 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
 
       const isSam = p.weaponKind === 'sam';
       const isRocket = p.weaponKind === 's24';
+      const isRod = p.weaponKind === 'kinetic_rod';
       slot.samGroup.visible = isSam;
       slot.rocketGroup.visible = isRocket;
-      slot.shellGroup.visible = !isSam && !isRocket;
+      slot.rodGroup.visible = isRod;
+      slot.shellGroup.visible = !isSam && !isRocket && !isRod;
 
-      if (isSam) {
+      if (isRod) {
+        const pulse = 0.9 + 0.28 * Math.abs(Math.sin(frame.t * 42 + i));
+        slot.rodPlasma.scale.set(pulse * 1.28, 0.96 + pulse * 0.22, 0.96 + pulse * 0.22);
+        slot.rodVaporCone.scale.set(0.95 + pulse * 0.14, 1.0 + pulse * 0.18, 1.0 + pulse * 0.18);
+        (slot.rodVaporCone.material as THREE.MeshBasicMaterial).opacity = 0.36 + 0.14 * pulse;
+        for (let k = 1; k <= TRAIL_SAMPLES_PER_PROJ; k++) {
+          const spr = trailPool[trailIdx++];
+          if (!spr) break;
+          spr.visible = true;
+          spr.position.set(
+            p.pos.x - p.dir.x * (k * 1.05),
+            p.pos.y - p.dir.y * (k * 1.05),
+            p.pos.z - p.dir.z * (k * 1.05),
+          );
+          const sz = 0.95 + k * 0.42;
+          spr.scale.set(sz, sz, 1);
+          const tMat = spr.material as THREE.SpriteMaterial;
+          tMat.color.setHex(k <= 2 ? 0xffe8a3 : 0xff8a24);
+          tMat.opacity = Math.max(0, 0.88 - k * 0.11);
+        }
+      } else if (isSam) {
         slot.samFlame.visible = p.boosterLit;
         if (p.boosterLit) {
           const flick = 0.85 + 0.3 * Math.abs(Math.sin(frame.t * 42 + i));
@@ -1763,9 +3091,34 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
           (spr.material as THREE.SpriteMaterial).opacity = Math.max(0, 0.68 - k * 0.1);
         }
       } else {
-        // APFSDS / shell: crisp metallic round + short tapered tracer tail
-        slot.shellGroup.scale.setScalar(p.weaponKind === 'apfsds' ? 1.05 : 1.15);
-        slot.tracer.scale.set(p.weaponKind === 'apfsds' ? 1.15 : 0.8, 1, 1);
+        // APFSDS / shell / denser glowing tracers on CIWS, MG, and rifles
+        const wLc = (p.weapon ?? '').toLowerCase();
+        const aLc = (p.attackerId ?? '').toLowerCase();
+        const isDenseTracer =
+          wLc.includes('tracer') ||
+          wLc.includes('mg') ||
+          wLc.includes('ciws') ||
+          wLc.includes('rifle') ||
+          aLc.includes('ciws');
+        slot.shellGroup.scale.setScalar(
+          isDenseTracer ? 1.18 : p.weaponKind === 'apfsds' ? 1.08 : 1.18,
+        );
+        slot.tracer.scale.set(
+          isDenseTracer ? 2.55 : p.weaponKind === 'apfsds' ? 1.35 : 0.95,
+          isDenseTracer ? 1.45 : 1.08,
+          isDenseTracer ? 1.45 : 1.08,
+        );
+        slot.tracerGlow.scale.set(
+          isDenseTracer ? 2.4 : 1.15,
+          isDenseTracer ? 1.55 : 0.9,
+          isDenseTracer ? 1.55 : 0.9,
+        );
+        const coreCol = isDenseTracer ? (p.team === 'red' ? 0xffa65c : 0xfff3b0) : 0xffd27d;
+        const glowCol = isDenseTracer ? (p.team === 'red' ? 0xff4518 : 0xff9b24) : 0xff8c2a;
+        (slot.tracer.material as THREE.MeshBasicMaterial).color.setHex(coreCol);
+        const gMat = slot.tracerGlow.material as THREE.MeshBasicMaterial;
+        gMat.color.setHex(glowCol);
+        gMat.opacity = isDenseTracer ? 0.62 : 0.3;
       }
     }
     for (let i = trailIdx; i < trailPool.length; i++) {
@@ -2053,7 +3406,7 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       (sp.ring.material as THREE.MeshBasicMaterial).opacity = fadeEnv * 0.82;
     }
 
-    // 5e) Thin subtle dust-ring ripples (opacity 0.35 -> 0, max radius ~3.5m) + dark debris/fireball core
+    // 5e) Crisp expanding ground shockwave ring + instant 2-frame white flash core
     for (let i = 0; i < shockwavePool.length; i++) {
       const ring = shockwavePool[i];
       const core = shockCorePool[i];
@@ -2065,18 +3418,21 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       }
       const u = Math.max(0, Math.min(1, sw.age / Math.max(0.01, sw.durationSec)));
       const easeOut = 1 - Math.pow(1 - u, 3);
-      const radius = Math.min(3.55, (0.45 + easeOut * 3.05) * sw.scale);
+      const radius = Math.min(9.5, (0.75 + easeOut * 7.8) * sw.scale);
       ring.visible = true;
-      ring.position.set(sw.pos.x, sw.pos.y + 0.07, sw.pos.z);
-      ring.scale.set(radius, 0.65, radius);
-      (ring.material as THREE.MeshBasicMaterial).opacity = Math.max(0, (1 - u) * 0.35);
+      ring.position.set(sw.pos.x, sw.pos.y + 0.09, sw.pos.z);
+      ring.scale.set(radius, 0.85, radius);
+      (ring.material as THREE.MeshBasicMaterial).opacity = Math.max(0, Math.pow(1 - u, 1.35) * 0.78);
 
       if (core) {
         core.visible = true;
-        const cSz = (1.1 + easeOut * 2.1) * sw.scale;
-        core.position.set(sw.pos.x, sw.pos.y + 0.45 + easeOut * 0.9, sw.pos.z);
+        const isFlash = sw.age <= 0.055;
+        const cSz = (isFlash ? 4.8 : 1.9 + easeOut * 3.2) * sw.scale;
+        core.position.set(sw.pos.x, sw.pos.y + 0.65 + easeOut * 1.1, sw.pos.z);
         core.scale.set(cSz, cSz, 1);
-        (core.material as THREE.SpriteMaterial).opacity = Math.max(0, (1 - u) * 0.62);
+        const cMat = core.material as THREE.SpriteMaterial;
+        cMat.color.setHex(isFlash ? 0xffffff : 0xffaa44);
+        cMat.opacity = isFlash ? 1.0 : Math.max(0, Math.pow(1 - u, 1.55) * 0.88);
       }
     }
 
@@ -2102,8 +3458,14 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
         spr.visible = false;
         continue;
       }
+      const dAge = 1 - Math.min(1, dp.opacity);
+      const wx = TAC_GLOBAL_WIND_XZ.x * dAge * 0.9;
+      const wz = TAC_GLOBAL_WIND_XZ.z * dAge * 0.9;
+      const dPush = frame.shockwaves.length > 0
+        ? computeBlastImpulse(dp.pos, frame.t, frame.shockwaves, 32, 7.0)
+        : { x: 0, y: 0, z: 0 };
       spr.visible = true;
-      spr.position.set(dp.pos.x, dp.pos.y, dp.pos.z);
+      spr.position.set(dp.pos.x + wx + dPush.x * 0.55, dp.pos.y + dPush.y * 0.35, dp.pos.z + wz + dPush.z * 0.55);
       spr.scale.set(dp.size, dp.size, 1);
       const dMat = spr.material as THREE.SpriteMaterial;
       dMat.color.setHex(dp.colorHex);
@@ -2131,9 +3493,9 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
           (p0.pos.z + p1.pos.z) * 0.5,
         );
         seg.lookAt(p1.pos.x, p1.pos.y, p1.pos.z);
-        const w = 0.72 + (1 - p0.opacity) * 0.55;
-        seg.scale.set(w, w, segLen * 1.05);
-        (seg.material as THREE.MeshBasicMaterial).opacity = Math.max(0, p0.opacity * 0.34);
+        const w = 0.92 + (1 - p0.opacity) * 1.45;
+        seg.scale.set(w, w, segLen * 1.08);
+        (seg.material as THREE.MeshBasicMaterial).opacity = Math.max(0, p0.opacity * 0.68);
       }
     }
     for (let i = ctIdx; i < contrailPool.length; i++) {
@@ -2145,11 +3507,12 @@ export function createTacConsoleRunner(timeline: CompiledTacTimeline): TacConsol
       updateLingeringImpactFx(rig, frame.t, evT);
     }
 
-    // 7) Drive Camera strictly from evaluated camera preset
+    // 7) Drive Camera strictly from evaluated camera preset & keep skyDome centered on camera
     camera.fov = frame.camera.fov;
     camera.updateProjectionMatrix();
     camera.position.set(frame.camera.pos.x, frame.camera.pos.y, frame.camera.pos.z);
     camera.lookAt(frame.camera.target.x, frame.camera.target.y, frame.camera.target.z);
+    lighting.skyDome.mesh.position.copy(camera.position);
 
     return frame;
   };

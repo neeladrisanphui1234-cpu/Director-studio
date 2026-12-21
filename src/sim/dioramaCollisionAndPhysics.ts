@@ -40,7 +40,8 @@ export type TerrainHeightKind =
   | 'snow_ridges'
   | 'runway_tarmac'
   | 'muddy_plains'
-  | 'orbital_earth';
+  | 'orbital_earth'
+  | 'beach_coast';
 
 /** Deterministic terrain height sampler (keeps units flush on ground). */
 export function sampleGroundHeight(
@@ -53,6 +54,13 @@ export function sampleGroundHeight(
     case 'runway_tarmac':
     case 'orbital_earth':
       return 0;
+    case 'beach_coast': {
+      // Split coastline: x < -2 is flat ocean (y=0), smoothly rising across shoreline into dunes for x > 2
+      const t = Math.max(0, Math.min(1, (x + 2.5) / 8.0));
+      const shore = t * t * (3 - 2 * t);
+      const dunes = Math.sin(x * 0.14 + z * 0.12) * 0.55 + Math.cos(x * 0.09 - z * 0.16) * 0.35 + 0.45;
+      return Math.max(0, dunes * shore);
+    }
     case 'desert_dunes': {
       // Keep central road lane flat for vehicles/convoy
       const laneFade = Math.min(1, Math.max(0, (Math.abs(z) - 4.5) / 6.0));
@@ -70,6 +78,24 @@ export function sampleGroundHeight(
       return Math.max(0, bump * laneFade);
     }
   }
+}
+
+/** Deterministic unit surface normal computed via central finite differences on sampleGroundHeight. */
+export function sampleGroundNormal(
+  terrain: TerrainHeightKind,
+  x: number,
+  z: number,
+  eps = 0.25,
+): Vec3 {
+  const hL = sampleGroundHeight(terrain, x - eps, z);
+  const hR = sampleGroundHeight(terrain, x + eps, z);
+  const hD = sampleGroundHeight(terrain, x, z - eps);
+  const hU = sampleGroundHeight(terrain, x, z + eps);
+  const nx = hL - hR;
+  const ny = 2 * eps;
+  const nz = hD - hU;
+  const len = Math.hypot(nx, ny, nz) || 1;
+  return { x: nx / len, y: ny / len, z: nz / len };
 }
 
 /** Resolve horizontal circle-vs-AABB push-out so actors never ghost through solids. */

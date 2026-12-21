@@ -262,10 +262,11 @@ export function buildEnvProp(id: EnvPropId, inkHex = 0x0b1117): THREE.Group {
       });
       geo.translate(0, 0, -1.58);
       geo.rotateY(Math.PI / 2);
-      addCelMesh(g, geo, concrete, ink, { edgeDeg: 24 });
+      addCelMesh(g, geo, makeToonMat(0xb6c0cb), ink, { edgeDeg: 24 });
       // Lifting lugs at top
-      addCelMesh(g, new THREE.TorusGeometry(0.09, 0.025, 6, 10, Math.PI), dark, ink, { x: -0.95, y: 2.75, edgeDeg: 32 });
-      addCelMesh(g, new THREE.TorusGeometry(0.09, 0.025, 6, 10, Math.PI), dark, ink, { x: 0.95, y: 2.75, edgeDeg: 32 });
+      const lugMat = makeToonMat(0x526070);
+      addCelMesh(g, new THREE.TorusGeometry(0.09, 0.025, 6, 10, Math.PI), lugMat, ink, { x: -0.95, y: 2.75, edgeDeg: 32 });
+      addCelMesh(g, new THREE.TorusGeometry(0.09, 0.025, 6, 10, Math.PI), lugMat, ink, { x: 0.95, y: 2.75, edgeDeg: 32 });
       break;
     }
     case 'barbed_wire_coil': {
@@ -381,21 +382,23 @@ export function buildEnvProp(id: EnvPropId, inkHex = 0x0b1117): THREE.Group {
       break;
     }
     case 'watchtower_steel': {
-      addCelPad(g, 2.8, 2.8, 0x262c35, ink);
+      addCelPad(g, 2.8, 2.8, 0x566270, ink);
+      const towerSteel = makeToonMat(0x7c8ea3);
+      const towerTrim = makeToonMat(0x556478);
       for (const sx of [-0.88, 0.88]) {
         for (const sz of [-0.88, 0.88]) {
-          addCelMesh(g, createBeveledBoxGeo(0.22, 4.6, 0.22, 0.025), steel, ink, { x: sx, y: 2.3, z: sz });
+          addCelMesh(g, createBeveledBoxGeo(0.22, 4.6, 0.22, 0.025), towerSteel, ink, { x: sx, y: 2.3, z: sz });
         }
       }
       // Cross braces
       for (const y of [1.5, 3.1]) {
-        addCelMesh(g, createBeveledBoxGeo(1.86, 0.12, 0.12, 0.015), dark, ink, { y, z: 0.88 });
-        addCelMesh(g, createBeveledBoxGeo(1.86, 0.12, 0.12, 0.015), dark, ink, { y, z: -0.88 });
+        addCelMesh(g, createBeveledBoxGeo(1.86, 0.12, 0.12, 0.015), towerTrim, ink, { y, z: 0.88 });
+        addCelMesh(g, createBeveledBoxGeo(1.86, 0.12, 0.12, 0.015), towerTrim, ink, { y, z: -0.88 });
       }
-      addCelMesh(g, createBeveledBoxGeo(2.55, 0.22, 2.55, 0.03), dark, ink, { y: 4.62 });
-      addCelMesh(g, createBeveledBoxGeo(2.12, 1.32, 2.12, 0.04), steel, ink, { y: 5.38 });
+      addCelMesh(g, createBeveledBoxGeo(2.55, 0.22, 2.55, 0.03), towerTrim, ink, { y: 4.62 });
+      addCelMesh(g, createBeveledBoxGeo(2.12, 1.32, 2.12, 0.04), towerSteel, ink, { y: 5.38 });
       addCelMesh(g, new THREE.BoxGeometry(2.18, 0.48, 2.18), glass, ink, { y: 5.62 });
-      addCelMesh(g, createBeveledBoxGeo(2.68, 0.2, 2.68, 0.03), dark, ink, { y: 6.18 });
+      addCelMesh(g, createBeveledBoxGeo(2.68, 0.2, 2.68, 0.03), towerTrim, ink, { y: 6.18 });
       const beacon = makeToonMat(0xef4444, { emissive: 0xef4444, emissiveIntensity: 0.9 });
       addCelMesh(g, new THREE.SphereGeometry(0.11, 8, 8), beacon, ink, { y: 6.4, edgeDeg: 36 });
       update = (t) => {

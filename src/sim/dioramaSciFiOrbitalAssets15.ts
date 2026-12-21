@@ -118,11 +118,18 @@ function buildKineticRodSat(g: THREE.Group, m: MatSet): (t: number) => void {
     addCelMesh(bus, new THREE.BoxGeometry(0.1, 0.09, 2.28), m.accent, m.ink, { y: 0.1, z: sz, edgeDeg: 40 });
   }
   addCelMesh(bus, new THREE.CylinderGeometry(0.32, 0.24, 0.95, 8), m.accent, m.ink, { y: -0.84 });
-  const rod = addCelMesh(bus, new THREE.ConeGeometry(0.12, 1.05, 6), m.emissive, m.ink, { y: -1.48, rx: Math.PI, edgeDeg: 45 });
+  const rodGroup = new THREE.Group();
+  rodGroup.name = 'kinetic_rod_payload';
+  rodGroup.userData.isDetachableRod = true;
+  rodGroup.position.set(0, -1.48, 0);
+  const rod = addCelMesh(rodGroup, new THREE.ConeGeometry(0.12, 1.05, 6), m.emissive, m.ink, { rx: Math.PI, edgeDeg: 45 });
+  rod.name = 'kinetic_rod_mesh';
+  rod.userData.isDetachableRod = true;
+  bus.add(rodGroup);
   g.add(bus);
   return (t: number) => {
     applyAircraftHover(bus, 2.25, t, 0.2, 0.9);
-    rod.position.y = -1.48 - ((t * 0.45) % 0.65) * 0.32;
+    rodGroup.position.y = -1.48 - ((t * 0.45) % 0.65) * 0.12;
   };
 }
 

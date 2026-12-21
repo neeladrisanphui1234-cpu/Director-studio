@@ -287,7 +287,11 @@ function buildWw1ObservationPost(g: THREE.Group, m: MatSet): (t: number) => void
 }
 
 function buildWw1BiplaneSopwith(g: THREE.Group, m: MatSet): (t: number) => void {
-  addContactShadow(g, 3.8, 4.5, 0.38);
+  addContactShadow(g, 3.8, 4.5, 0.34);
+  const fuseMat = makeToonMat(0x88916c);
+  const wingMat = makeToonMat(0xc8bc9d);
+  const strutMat = makeToonMat(0x9a7552);
+  const cowlMat = makeToonMat(0x6c7580);
   const body = new THREE.Group();
   body.position.set(0, 1.05, 0);
   const fuseGeo = createSideExtrudeProfile(
@@ -302,13 +306,13 @@ function buildWw1BiplaneSopwith(g: THREE.Group, m: MatSet): (t: number) => void 
     0.5,
     true,
   );
-  addCelMesh(body, fuseGeo, m.hull, m.ink, { edgeDeg: 24 });
-  addCelMesh(body, createBeveledBoxGeo(0.78, 0.07, 4.15, 0.025), m.accent, m.ink, { x: 0.34, y: -0.16 });
-  addCelMesh(body, createBeveledBoxGeo(0.84, 0.07, 4.35, 0.025), m.accent, m.ink, { x: 0.48, y: 0.68 });
+  addCelMesh(body, fuseGeo, fuseMat, m.ink, { edgeDeg: 24 });
+  addCelMesh(body, createBeveledBoxGeo(0.78, 0.07, 4.15, 0.025), wingMat, m.ink, { x: 0.34, y: -0.16 });
+  addCelMesh(body, createBeveledBoxGeo(0.84, 0.07, 4.35, 0.025), wingMat, m.ink, { x: 0.48, y: 0.68 });
   for (const sz of [-1.2, -0.45, 0.45, 1.2]) {
-    addCelMesh(body, new THREE.CylinderGeometry(0.024, 0.024, 0.84, 5), m.timber, m.ink, { x: 0.42, y: 0.26, z: sz });
+    addCelMesh(body, new THREE.CylinderGeometry(0.024, 0.024, 0.84, 5), strutMat, m.ink, { x: 0.42, y: 0.26, z: sz });
   }
-  addCelMesh(body, createBeveledBoxGeo(0.56, 0.06, 1.4, 0.02), m.hull, m.ink, { x: -1.32, y: 0.12 });
+  addCelMesh(body, createBeveledBoxGeo(0.56, 0.06, 1.4, 0.02), fuseMat, m.ink, { x: -1.32, y: 0.12 });
   const rudderGeo = createSideExtrudeProfile(
     [
       [-1.6, 0.1],
@@ -319,12 +323,12 @@ function buildWw1BiplaneSopwith(g: THREE.Group, m: MatSet): (t: number) => void 
     0.07,
     true,
   );
-  addCelMesh(body, rudderGeo, m.hull, m.ink, { edgeDeg: 24 });
-  addCelMesh(body, new THREE.CylinderGeometry(0.32, 0.3, 0.34, 12), m.dark, m.ink, { x: 1.54, rz: Math.PI / 2 });
-  const prop = addCelMesh(body, createBeveledBoxGeo(0.06, 1.38, 0.12, 0.02), m.timber, m.ink, { x: 1.74 });
+  addCelMesh(body, rudderGeo, fuseMat, m.ink, { edgeDeg: 24 });
+  addCelMesh(body, new THREE.CylinderGeometry(0.32, 0.3, 0.34, 12), cowlMat, m.ink, { x: 1.54, rz: Math.PI / 2 });
+  const prop = addCelMesh(body, createBeveledBoxGeo(0.06, 1.38, 0.12, 0.02), strutMat, m.ink, { x: 1.74 });
   for (const sz of [-0.52, 0.52]) {
-    addCelMesh(body, new THREE.CylinderGeometry(0.24, 0.24, 0.1, 10), m.dark, m.ink, { x: 0.65, y: -0.7, z: sz, rx: Math.PI / 2 });
-    addCelMesh(body, new THREE.BoxGeometry(0.06, 0.62, 0.06), m.dark, m.ink, { x: 0.62, y: -0.38, z: sz });
+    addCelMesh(body, new THREE.CylinderGeometry(0.24, 0.24, 0.1, 10), cowlMat, m.ink, { x: 0.65, y: -0.7, z: sz, rx: Math.PI / 2 });
+    addCelMesh(body, new THREE.BoxGeometry(0.06, 0.62, 0.06), strutMat, m.ink, { x: 0.62, y: -0.38, z: sz });
   }
   g.add(body);
   return (t: number) => {

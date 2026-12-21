@@ -226,14 +226,16 @@ export function createAiGridChokepointAsset(
     }
 
     case 'satcom_radome_cluster': {
-      addCelPad(group, 7.6, 4.6, 0x2a333c, ink, 0x38bdf8);
+      addCelPad(group, 7.6, 4.6, 0x566270, ink, 0x38bdf8);
+      const radomePlinth = makeToonMat(0x7c8a98);
+      const radomeShell = makeToonMat(0xcfd8e2);
       for (const s of [
         { x: -1.8, z: -0.6, r: 1.05, h: 1.2 },
         { x: 0.4, z: 0.4, r: 1.45, h: 1.65 },
         { x: 2.3, z: -0.7, r: 0.85, h: 1.0 },
       ]) {
-        addCelMesh(group, new THREE.CylinderGeometry(s.r * 0.72, s.r * 0.82, s.h, 10), concreteDark, ink, { x: s.x, y: s.h / 2, z: s.z });
-        addCelMesh(group, new THREE.IcosahedronGeometry(s.r, 1), concrete, ink, { x: s.x, y: s.h + s.r * 0.72, z: s.z, edgeDeg: 22 });
+        addCelMesh(group, new THREE.CylinderGeometry(s.r * 0.72, s.r * 0.82, s.h, 10), radomePlinth, ink, { x: s.x, y: s.h / 2, z: s.z });
+        addCelMesh(group, new THREE.IcosahedronGeometry(s.r, 1), radomeShell, ink, { x: s.x, y: s.h + s.r * 0.72, z: s.z, edgeDeg: 22 });
       }
       break;
     }
