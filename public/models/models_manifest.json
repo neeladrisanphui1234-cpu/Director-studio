@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "models": {
+    "type_055": {
+      "fileName": "type_055.glb",
+      "yawOffset": 3.141592653589793,
+      "targetMeters": 50,
+      "axis": "length",
+      "category": "default",
+      "updatedAt": 1797861612069
+    },
+    "j_20_model": {
+      "fileName": "j_20_model.glb",
+      "yawOffset": 1.5707963267948966,
+      "targetMeters": 5,
+      "axis": "length",
+      "category": "default",
+      "updatedAt": 1797861612070
+    },
+    "dassault_rafale": {
+      "fileName": "dassault_rafale.glb",
+      "yawOffset": 3.141592653589793,
+      "targetMeters": 5,
+      "axis": "length",
+      "category": "default",
+      "updatedAt": 1797861612070
+    },
+    "artillery_gun_from_fps_creator_classic": {
+      "fileName": "artillery_gun_from_fps_creator_classic.glb",
+      "yawOffset": 1.5707963267948966,
+      "targetMeters": 6,
+      "axis": "length",
+      "category": "vehicle",
+      "updatedAt": 1797861612070
+    },
+    "guard_tower_from_fps_creator_classic": {
+      "fileName": "guard_tower_from_fps_creator_classic.glb",
+      "yawOffset": 0,
+      "targetMeters": 8,
+      "axis": "height",
+      "category": "building",
+      "updatedAt": 1797861612070
+    },
+    "table_e_from_fps_creator_classic": {
+      "fileName": "table_e_from_fps_creator_classic.glb",
+      "yawOffset": 0,
+      "targetMeters": 5,
+      "axis": "length",
+      "category": "default",
+      "updatedAt": 1797861612070
+    },
+    "equipment_b_from_fps_creator_classic": {
+      "fileName": "equipment_b_from_fps_creator_classic.glb",
+      "yawOffset": 1.5707963267948966,
+      "targetMeters": 5,
+      "axis": "length",
+      "category": "default",
+      "updatedAt": 1797861612070
+    }
+  }
+}
