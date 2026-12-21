@@ -1,0 +1,56 @@
+name: Sync Studio Patches & Models from Drive
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: drive-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install rclone
+        run: curl -fsSL https://rclone.org/install.sh | sudo bash
+      - name: Configure rclone
+        env:
+          GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+        run: |
+          [ -n "$GDRIVE_SA_JSON" ] || { echo "Missing GDRIVE_SA_JSON secret"; exit 1; }
+          printf '%s' "$GDRIVE_SA_JSON" > /tmp/gdrive_sa.json
+          FOLDER_ID="${GDRIVE_FOLDER_ID:-1k_qWg7tt_nUavgI8Y4PVGcNkMSIHhldD}"
+          mkdir -p ~/.config/rclone
+          cat > ~/.config/rclone/rclone.conf <<EOF
+          [gdrive]
+          type = drive
+          scope = drive.readonly
+          service_account_file = /tmp/gdrive_sa.json
+          root_folder_id = ${FOLDER_ID}
+          EOF
+      - name: Sync GLBs and _studio_patches/ only (skip legacy _packs/)
+        run: |
+          mkdir -p public/models /tmp/glb_zips /tmp/studio_patches
+          rclone copy gdrive: public/models --include "*.glb" --exclude "_packs/**" --exclude "_studio_patches/**" --fast-list
+          rclone copy gdrive: /tmp/glb_zips --include "glb_pack_*.zip" --exclude "_packs/**" --fast-list
+          for z in /tmp/glb_zips/*.zip; do [ -f "$z" ] && unzip -o -q "$z" -d .; done
+          rclone copy gdrive:_studio_patches /tmp/studio_patches --include "*.zip" --fast-list || true
+          for z in $(ls -1 /tmp/studio_patches/*.zip 2>/dev/null | sort); do
+            echo "[PATCH] Extracting $(basename "$z")"
+            unzip -o -q "$z" -d .
+          done
+      - name: Clean up
+        if: always()
+        run: rm -rf /tmp/gdrive_sa.json ~/.config/rclone/rclone.conf /tmp/glb_zips /tmp/studio_patches
+      - name: Commit synced changes
+        run: |
+          git config user.name "Director Drive Sync Bot"
+          git config user.email "actions@github.com"
+          git add -A
+          git diff --cached --quiet || (git commit -m "chore(sync): apply Drive models/studio patches" && git push origin main)

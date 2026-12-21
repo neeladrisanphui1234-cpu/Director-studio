@@ -1,0 +1,64 @@
+name: Sync Sketchfab GLB Models
+on:
+  push:
+    paths: ["public/models/models.json"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download missing GLBs from Sketchfab
+        env:
+          SKETCHFAB_TOKEN: ${{ secrets.SKETCHFAB_TOKEN }}
+        run: |
+          python3 - << 'EOF'
+          import json, os, subprocess, time, urllib.request, urllib.error
+          token = os.environ["SKETCHFAB_TOKEN"].strip()
+          ua = "Mozilla/5.0"
+          manifest = json.load(open("public/models/models.json"))
+          os.makedirs("public/models", exist_ok=True)
+          for item in manifest:
+              dest = os.path.join("public/models", item["file"])
+              if os.path.exists(dest) and os.path.getsize(dest) > 0:
+                  print(f"Skip existing: {dest}")
+                  continue
+              req = urllib.request.Request(
+                  f"https://api.sketchfab.com/v3/models/{item['uid']}/download",
+                  headers={"Authorization": f"Token {token}", "User-Agent": ua},
+              )
+              url = None
+              for attempt in range(3):
+                  try:
+                      url = json.loads(urllib.request.urlopen(req, timeout=30).read())["glb"]["url"]
+                      break
+                  except urllib.error.HTTPError as e:
+                      if e.code == 429:
+                          if attempt < 2:
+                              wait = 25 * (attempt + 1)
+                              print(f"429 on {item['file']}, waiting {wait}s...")
+                              time.sleep(wait)
+                          else:
+                              print(f"Still 429 on {item['file']}, stopping early to commit what we got.")
+                      else:
+                          print(f"HTTP {e.code} on {item['file']}, skipping.")
+                          break
+              if not url:
+                  break
+              subprocess.check_call(["curl", "-sSL", "--retry", "4", "-A", ua, "-o", dest, url])
+              print(f"Downloaded: {dest} ({os.path.getsize(dest)} bytes)")
+              time.sleep(4)
+          EOF
+
+      - name: Commit downloaded models
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add public/models/*.glb
+          git diff --cached --quiet || (git commit -m "chore(models): sync Sketchfab GLB assets" && git push)
